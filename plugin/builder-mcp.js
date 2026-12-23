@@ -7,6 +7,7 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Ide from 'gi://Ide';
 import Panel from 'gi://Panel';
+import Vte from 'gi://Vte?version=3.91';
 import system from 'system';
 
 const BUS_NAME = 'org.gnome.Builder.Mcp';
@@ -240,7 +241,7 @@ function status(app) {
     project,
     workspace_id: workspaceId,
     pages_open: pagesOpen,
-    jobs: { active: 0 },
+    jobs: { active: activeJobCount() },
   };
 }
 
@@ -1950,6 +1951,1628 @@ async function diagnosticsGet(app, params) {
   };
 }
 
+// ── Jobs, build, run (R7) ────────────────────────────────────────────────────
+
+const MAX_JOB_OUTPUT_BYTES = 1024 * 1024;
+const MAX_TERMINAL_OUTPUT_BYTES = 512 * 1024;
+const MAX_RECENT_JOBS = 40;
+
+function concatByteParts(parts, total) {
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+function decodeUtf8Prefix(bytes) {
+  if (!bytes || bytes.length === 0) return { text: '', used: 0 };
+  let used = bytes.length;
+  let valid = false;
+  for (let trim = 0; trim <= 3 && trim < bytes.length; trim++) {
+    try {
+      new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, bytes.length - trim));
+      used = bytes.length - trim;
+      valid = true;
+      break;
+    } catch {
+      /* try shorter */
+    }
+  }
+  if (!valid) used = bytes.length;
+  try {
+    return { text: new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, used)), used };
+  } catch {
+    return { text: new TextDecoder('utf-8').decode(bytes.subarray(0, used)), used };
+  }
+}
+
+class OutputBuffer {
+  constructor(maxBytes) {
+    this.maxBytes = maxBytes;
+    this.chunks = [];
+    this.start = 0;
+    this.end = 0;
+  }
+
+  appendBytes(input) {
+    if (!input || input.length === 0) return;
+    const data = input instanceof Uint8Array ? input.slice() : new Uint8Array(input);
+    if (data.length === 0) return;
+    this.chunks.push({ offset: this.end, data });
+    this.end += data.length;
+    while (this.end - this.start > this.maxBytes && this.chunks.length > 0) {
+      const first = this.chunks[0];
+      const excess = this.end - this.start - this.maxBytes;
+      if (first.data.length <= excess) {
+        this.chunks.shift();
+        this.start += first.data.length;
+      } else {
+        this.chunks[0] = { offset: first.offset + excess, data: first.data.subarray(excess) };
+        this.start += excess;
+      }
+    }
+  }
+
+  appendText(text) {
+    if (!text) return;
+    this.appendBytes(new TextEncoder().encode(text));
+  }
+
+  readText(cursor, maxBytes) {
+    if (!Number.isInteger(cursor) || cursor < 0) {
+      throw new ToolError('invalid_params', 'cursor must be a non-negative integer.');
+    }
+    if (cursor > this.end) {
+      throw new ToolError('invalid_params', `cursor ${cursor} is past the end of output (${this.end}).`);
+    }
+    let dropped = false;
+    let droppedBytes = 0;
+    let pos = cursor;
+    if (pos < this.start) {
+      dropped = true;
+      droppedBytes = this.start - pos;
+      pos = this.start;
+    }
+    const readStart = pos;
+    let remaining = maxBytes;
+    const parts = [];
+    let copied = 0;
+    for (const chunk of this.chunks) {
+      if (remaining <= 0) break;
+      const cStart = chunk.offset;
+      const cEnd = chunk.offset + chunk.data.length;
+      if (cEnd <= pos) continue;
+      const from = Math.max(pos, cStart) - cStart;
+      const take = Math.min(chunk.data.length - from, remaining);
+      if (take <= 0) continue;
+      parts.push(chunk.data.subarray(from, from + take));
+      copied += take;
+      pos += take;
+      remaining -= take;
+    }
+    const combined = copied > 0 ? concatByteParts(parts, copied) : new Uint8Array(0);
+    const decoded = decodeUtf8Prefix(combined);
+    const nextCursor = readStart + decoded.used;
+    return {
+      text: decoded.text,
+      nextCursor,
+      bytesRead: decoded.used,
+      dropped,
+      droppedBytes,
+      hasMore: nextCursor < this.end,
+      outputStartCursor: this.start,
+      outputEndCursor: this.end,
+    };
+  }
+}
+
+const jobRegistry = { jobs: new Map(), seq: 1 };
+
+function activeJobCount() {
+  let count = 0;
+  for (const job of jobRegistry.jobs.values()) if (job.state === 'running') count += 1;
+  return count;
+}
+
+function stopJobMonitor(job) {
+  if (job.monitorId) {
+    try {
+      GLib.source_remove(job.monitorId);
+    } catch {
+      /* ignore */
+    }
+    job.monitorId = 0;
+  }
+}
+
+function pruneJobRegistry() {
+  const finished = [...jobRegistry.jobs.values()]
+    .filter((j) => j.state !== 'running')
+    .sort((a, b) => b.seq - a.seq);
+  for (let i = MAX_RECENT_JOBS; i < finished.length; i++) {
+    jobRegistry.jobs.delete(finished[i].job_id);
+  }
+}
+
+function createJob(app, root, fields) {
+  const seq = jobRegistry.seq++;
+  const now = new Date().toISOString();
+  const job = {
+    job_id: `job-${seq}`,
+    seq,
+    state: 'running',
+    created_at: now,
+    started_at: now,
+    finished_at: null,
+    exit_code: null,
+    signal: null,
+    error: null,
+    cancel_requested: false,
+    output: new OutputBuffer(MAX_JOB_OUTPUT_BYTES),
+    cancel: null,
+    cleanup: null,
+    monitorId: 0,
+    ...fields,
+  };
+  jobRegistry.jobs.set(job.job_id, job);
+  job.monitorId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+    if (job.state !== 'running') {
+      job.monitorId = 0;
+      return GLib.SOURCE_REMOVE;
+    }
+    let currentRoot = null;
+    try {
+      const wb = app.get_active_workbench?.() ?? null;
+      currentRoot = projectRootIfAny(wb);
+    } catch {
+      currentRoot = null;
+    }
+    if (currentRoot !== root) {
+      job.monitorId = 0;
+      try {
+        job.cancel?.();
+      } catch {
+        /* ignore */
+      }
+      finishJob(job, 'interrupted', { error: 'Project closed or switched while the job was running.' });
+      return GLib.SOURCE_REMOVE;
+    }
+    return GLib.SOURCE_CONTINUE;
+  });
+  pruneJobRegistry();
+  return job;
+}
+
+function finishJob(job, state, extra = {}) {
+  if (job.state !== 'running') return false;
+  job.state = state;
+  job.finished_at = new Date().toISOString();
+  if (extra.exit_code !== undefined) job.exit_code = extra.exit_code;
+  if (extra.signal !== undefined) job.signal = extra.signal;
+  if (extra.error !== undefined) job.error = extra.error;
+  if (extra.error_count !== undefined) job.error_count = extra.error_count;
+  if (extra.warning_count !== undefined) job.warning_count = extra.warning_count;
+  stopJobMonitor(job);
+  const cleanup = job.cleanup;
+  job.cleanup = null;
+  job.cancel = null;
+  try {
+    cleanup?.();
+  } catch {
+    /* ignore */
+  }
+  pruneJobRegistry();
+  return true;
+}
+
+function jobPublic(job) {
+  const pub = {
+    job_id: job.job_id,
+    kind: job.kind,
+    state: job.state,
+    title: job.title,
+    created_at: job.created_at,
+    started_at: job.started_at,
+    finished_at: job.finished_at,
+    exit_code: job.exit_code,
+    signal: job.signal,
+    error: job.error,
+    cancel_requested: job.cancel_requested,
+    cursor_start: job.output.start,
+    cursor_end: job.output.end,
+    output_bytes: job.output.end - job.output.start,
+  };
+  for (const key of [
+    'phase',
+    'target',
+    'builddir',
+    'command_id',
+    'display_name',
+    'argv',
+    'cwd',
+    'error_count',
+    'warning_count',
+  ]) {
+    if (job[key] !== undefined) pub[key] = job[key];
+  }
+  return pub;
+}
+
+function jobsList() {
+  const jobs = [...jobRegistry.jobs.values()].sort((a, b) => a.seq - b.seq).map((job) => jobPublic(job));
+  return { active_count: activeJobCount(), count: jobs.length, jobs };
+}
+
+function jobGet(params) {
+  const jobId = params?.job_id;
+  if (typeof jobId !== 'string' || jobId.length === 0) {
+    throw new ToolError('invalid_params', 'job_id must be a non-empty string.');
+  }
+  const job = jobRegistry.jobs.get(jobId);
+  if (!job) throw new ToolError('not_found', `No job with id ${jobId}.`);
+  return jobPublic(job);
+}
+
+function jobRead(params) {
+  const jobId = params?.job_id;
+  if (typeof jobId !== 'string' || jobId.length === 0) {
+    throw new ToolError('invalid_params', 'job_id must be a non-empty string.');
+  }
+  const job = jobRegistry.jobs.get(jobId);
+  if (!job) throw new ToolError('not_found', `No job with id ${jobId}.`);
+  const cursor = params?.cursor === undefined ? 0 : params.cursor;
+  const maxBytes = params?.max_bytes === undefined ? 65536 : params.max_bytes;
+  if (!Number.isInteger(maxBytes) || maxBytes < 4 || maxBytes > 1048576) {
+    throw new ToolError('invalid_params', 'max_bytes must be an integer between 4 and 1048576.');
+  }
+  let read;
+  try {
+    read = job.output.readText(cursor, maxBytes);
+  } catch (e) {
+    if (e instanceof ToolError) throw e;
+    throw new ToolError('invalid_params', e?.message ?? String(e));
+  }
+  return {
+    ...jobPublic(job),
+    text: read.text,
+    cursor: read.nextCursor,
+    next_cursor: read.nextCursor,
+    bytes_read: read.bytesRead,
+    dropped: read.dropped,
+    dropped_bytes: read.droppedBytes,
+    truncated: read.hasMore,
+    has_more: read.hasMore,
+    eof: job.state !== 'running' && read.nextCursor >= job.output.end,
+    output_start_cursor: read.outputStartCursor,
+    output_end_cursor: read.outputEndCursor,
+  };
+}
+
+function jobCancel(app, params) {
+  const jobId = params?.job_id;
+  if (typeof jobId !== 'string' || jobId.length === 0) {
+    throw new ToolError('invalid_params', 'job_id must be a non-empty string.');
+  }
+  const job = jobRegistry.jobs.get(jobId);
+  if (!job) throw new ToolError('not_found', `No job with id ${jobId}.`);
+  if (params?.expected_state !== undefined && job.state !== params.expected_state) {
+    throw new ToolError('conflict', `Job ${jobId} is no longer ${params.expected_state} (state: ${job.state}).`);
+  }
+  if (job.state !== 'running') {
+    throw new ToolError('conflict', `Job ${jobId} is not running (state: ${job.state}).`);
+  }
+  job.cancel_requested = true;
+  try {
+    job.cancel?.();
+  } catch (e) {
+    throw new ToolError('command_failed', `Could not cancel job ${jobId}: ${e?.message ?? e}`);
+  }
+  GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2000, () => {
+    if (job.state === 'running') {
+      try {
+        job.cancel?.();
+      } catch {
+        /* ignore */
+      }
+      finishJob(job, 'cancelled', { error: 'Cancellation requested; job did not exit promptly.' });
+    }
+    return GLib.SOURCE_REMOVE;
+  });
+  return { job_id: jobId, cancel_requested: true, state: job.state };
+}
+
+function readActionStateString(obj, actionName) {
+  try {
+    const variant = obj.get_action_state?.(actionName) ?? null;
+    if (!variant) return null;
+    const value = variant.deepUnpack ? variant.deepUnpack() : variant;
+    return typeof value === 'string' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function defaultBuildTarget(ctx) {
+  try {
+    const muxer = ctx.ref_action_muxer?.() ?? null;
+    if (!muxer) return null;
+    let value = readActionStateString(muxer, 'build-manager.default-build-target');
+    if (value === null) {
+      try {
+        const group = muxer.get_action_group?.('build-manager') ?? null;
+        if (group) value = readActionStateString(group, 'default-build-target');
+      } catch {
+        /* ignore */
+      }
+    }
+    return value && value.length > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function fetchBuildTargets(ctx) {
+  return new Promise((resolve, reject) => {
+    let bm;
+    try {
+      bm = Ide.BuildManager.from_context(ctx);
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    if (!bm) {
+      reject(new Error('no build manager'));
+      return;
+    }
+    bm.list_targets_async(null, (_source, res) => {
+      try {
+        const model = bm.list_targets_finish(res);
+        const items = [];
+        if (model) {
+          const n = model.get_n_items();
+          for (let i = 0; i < n; i++) {
+            const t = model.get_item(i);
+            if (!t) continue;
+            items.push({
+              target: t,
+              name: t.get_name?.() ?? null,
+              display_name: t.get_display_name?.() ?? null,
+              kind: ARTIFACT_KINDS[t.get_kind?.() ?? 0] ?? String(t.get_kind?.() ?? 0),
+              language: t.get_language?.() ?? null,
+              priority: t.get_priority?.() ?? null,
+            });
+          }
+        }
+        resolve({ model, items });
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
+async function buildTargetsList(app) {
+  const { wb, ctx, root, projectInfo: p } = requireProject(app);
+  const bm = Ide.BuildManager.from_context(ctx);
+  const cm = Ide.ConfigManager.from_context(ctx);
+  const configs = [];
+  let currentId = null;
+  try {
+    const cur = cm.get_current?.() ?? null;
+    currentId = cur?.get_id?.() ?? null;
+  } catch {
+    currentId = null;
+  }
+  let nConfigs = 0;
+  try {
+    if (typeof cm.get_n_items === 'function') nConfigs = cm.get_n_items();
+  } catch {
+    nConfigs = 0;
+  }
+  for (let i = 0; i < nConfigs; i++) {
+    let c = null;
+    try {
+      c = cm.get_item(i);
+    } catch {
+      c = null;
+    }
+    if (!c) continue;
+    configs.push({
+      id: c.get_id?.() ?? null,
+      display_name: c.get_display_name?.() ?? null,
+      description: c.get_description?.() ?? null,
+      runtime_id: c.get_runtime_id?.() ?? null,
+      toolchain_id: c.get_toolchain_id?.() ?? null,
+      ready: c.get_ready?.() ?? false,
+      dirty: c.get_dirty?.() ?? false,
+      current: (c.get_id?.() ?? null) === currentId,
+    });
+  }
+  let buildSystem = null;
+  try {
+    const bs = wb.get_build_system?.() ?? null;
+    if (bs) {
+      buildSystem = {
+        id: bs.get_id?.() ?? null,
+        display_name: bs.get_display_name?.() ?? null,
+        project_version: bs.get_project_version?.() ?? null,
+      };
+    }
+  } catch {
+    buildSystem = null;
+  }
+  if (!buildSystem && p?.get_build_system_name?.()) {
+    buildSystem = { id: null, display_name: p.get_build_system_name(), project_version: null };
+  }
+  let targets = [];
+  let targetError = null;
+  try {
+    const fetched = await fetchBuildTargets(ctx);
+    targets = fetched.items.map(({ target, ...rest }) => rest);
+  } catch (e) {
+    targetError = e?.message ?? String(e);
+  }
+  const pipeline = bm.get_pipeline?.() ?? null;
+  return {
+    root,
+    build_system: buildSystem,
+    configs,
+    current_config_id: currentId,
+    targets,
+    default_target: defaultBuildTarget(ctx),
+    build: {
+      pipeline_ready: !!pipeline && !!pipeline.is_ready?.(),
+      can_build: !!bm.get_can_build?.(),
+      busy: !!bm.get_busy?.(),
+    },
+    target_error: targetError,
+  };
+}
+
+async function buildPlan(app, params) {
+  const { wb, ctx, root, projectInfo: p } = requireProject(app);
+  const kind = params?.kind === 'clean' ? 'clean' : 'build';
+  const rebuild = kind === 'build' && params?.rebuild === true;
+  const targetName = typeof params?.target === 'string' && params.target.length > 0 ? params.target : null;
+  const bm = Ide.BuildManager.from_context(ctx);
+  const pipeline = bm.get_pipeline?.() ?? null;
+  const canBuild = !!bm.get_can_build?.();
+  const ready = !!pipeline && !!pipeline.is_ready?.();
+  if (!pipeline || !canBuild || !ready) {
+    throw new ToolError(
+      'unsupported',
+      `Build is not configured or the pipeline is not ready (build system: ${p?.get_build_system_name?.() ?? 'unknown'}). Open or configure the project in Builder and retry.`,
+      {
+        build_system: p?.get_build_system_name?.() ?? null,
+        pipeline: !!pipeline,
+        pipeline_ready: ready,
+        can_build: canBuild,
+      }
+    );
+  }
+  if (bm.get_busy?.()) {
+    throw new ToolError('builder_busy', 'A build or clean operation is already running.');
+  }
+  if (kind === 'clean' && targetName !== null) {
+    throw new ToolError(
+      'unsupported',
+      'Builder pipeline clean is project-wide; omit target to clean build artifacts.',
+      { requested_target: targetName }
+    );
+  }
+  let targetInfo = null;
+  let availableNames = [];
+  if (targetName !== null) {
+    let fetched;
+    try {
+      fetched = await fetchBuildTargets(ctx);
+    } catch (e) {
+      throw new ToolError('not_found', `Build targets are not available yet: ${e?.message ?? e}`);
+    }
+    availableNames = fetched.items.map((i) => i.name).filter(Boolean);
+    const match = fetched.items.find((i) => i.name === targetName || i.display_name === targetName);
+    if (!match) {
+      throw new ToolError('not_found', `Unknown build target: ${targetName}`, {
+        available_targets: availableNames,
+      });
+    }
+    targetInfo = {
+      name: match.name,
+      display_name: match.display_name,
+      kind: match.kind,
+      language: match.language,
+      priority: match.priority,
+    };
+  }
+  let config = null;
+  try {
+    const c = pipeline.get_config?.() ?? null;
+    if (c) config = { id: c.get_id?.() ?? null, display_name: c.get_display_name?.() ?? null };
+  } catch {
+    config = null;
+  }
+  let buildSystemName = p?.get_build_system_name?.() ?? null;
+  try {
+    const bs = wb.get_build_system?.() ?? null;
+    if (bs) buildSystemName = bs.get_display_name?.() ?? bs.get_id?.() ?? buildSystemName;
+  } catch {
+    /* keep project info name */
+  }
+  return {
+    kind,
+    action: kind === 'clean' ? 'clean' : rebuild ? 'rebuild' : 'build',
+    phase: kind === 'clean' ? 'clean' : rebuild ? 'rebuild' : 'build',
+    rebuild,
+    root,
+    build_system: buildSystemName,
+    config,
+    target: targetInfo,
+    target_name: targetInfo?.name ?? null,
+    default_target: defaultBuildTarget(ctx),
+    builddir: pipeline.get_builddir?.() ?? null,
+    srcdir: pipeline.get_srcdir?.() ?? null,
+    can_build: canBuild,
+    pipeline_ready: ready,
+    available_targets: availableNames,
+  };
+}
+
+function buildStart(app, params) {
+  return (async () => {
+    const plan = await buildPlan(app, {
+      kind: params?.kind,
+      target: params?.target,
+      rebuild: params?.rebuild,
+    });
+    const { ctx, root } = requireProject(app);
+    const bm = Ide.BuildManager.from_context(ctx);
+    const pipeline = bm.get_pipeline();
+    if (bm.get_busy?.()) {
+      throw new ToolError('conflict', 'A build or clean operation started since preview.');
+    }
+    if (!pipeline || !pipeline.is_ready?.() || !bm.get_can_build?.()) {
+      throw new ToolError('conflict', 'Build pipeline state changed since preview.');
+    }
+    const phaseMask = Ide.PipelinePhase.BUILD;
+    const job = createJob(app, root, {
+      kind: plan.kind === 'clean' ? 'clean' : 'build',
+      title:
+        plan.phase === 'clean'
+          ? 'Clean project'
+          : `${plan.phase} ${plan.target?.display_name ?? plan.target_name ?? 'project'}`,
+      phase: plan.phase,
+      target: plan.target_name ?? undefined,
+      builddir: plan.builddir ?? undefined,
+      display_name: plan.kind === 'clean' ? 'clean' : plan.phase,
+    });
+    let observerId = 0;
+    const onLog = (_stream, message) => {
+      try {
+        const text = message ?? '';
+        job.output.appendText(text.endsWith('\n') ? text : `${text}\n`);
+      } catch (e) {
+        log(`build log observer failed: ${e?.message ?? e}`);
+      }
+    };
+    try {
+      observerId = pipeline.add_log_observer(onLog);
+    } catch (e) {
+      log(`build log observer unavailable: ${e?.message ?? e}`);
+    }
+    job.cleanup = () => {
+      if (observerId) {
+        try {
+          pipeline.remove_log_observer(observerId);
+        } catch {
+          /* ignore */
+        }
+        observerId = 0;
+      }
+      job.cleanup = null;
+    };
+    job.cancel = () => {
+      bm.cancel?.();
+    };
+    const done = (error) => {
+      if (job.state !== 'running') return;
+      let errorCount = 0;
+      let warningCount = 0;
+      try {
+        errorCount = bm.get_error_count?.() ?? 0;
+      } catch {
+        errorCount = 0;
+      }
+      try {
+        warningCount = bm.get_warning_count?.() ?? 0;
+      } catch {
+        warningCount = 0;
+      }
+      if (error) {
+        finishJob(job, job.cancel_requested ? 'cancelled' : 'failed', {
+          error: error?.message ?? String(error),
+          error_count: errorCount,
+          warning_count: warningCount,
+        });
+      } else {
+        finishJob(job, 'succeeded', {
+          exit_code: 0,
+          error_count: errorCount,
+          warning_count: warningCount,
+        });
+      }
+    };
+    let targetsArg = null;
+    const targetObj = async () => {
+      if (!plan.target_name) return null;
+      const fetched = await fetchBuildTargets(ctx);
+      const match = fetched.items.find((i) => i.name === plan.target_name);
+      if (!match) throw new ToolError('conflict', `Build target no longer exists: ${plan.target_name}`);
+      return [match.target];
+    };
+    try {
+      if (plan.kind === 'clean') {
+        bm.clean_async(phaseMask, null, (_source, res) => {
+          let err = null;
+          try {
+            bm.clean_finish(res);
+          } catch (e) {
+            err = e;
+          }
+          done(err);
+        });
+      } else {
+        targetsArg = await targetObj();
+        if (plan.phase === 'rebuild') {
+          bm.rebuild_async(phaseMask, targetsArg, null, (_source, res) => {
+            let err = null;
+            try {
+              bm.rebuild_finish(res);
+            } catch (e) {
+              err = e;
+            }
+            done(err);
+          });
+        } else {
+          bm.build_async(phaseMask, targetsArg, null, (_source, res) => {
+            let err = null;
+            try {
+              bm.build_finish(res);
+            } catch (e) {
+              err = e;
+            }
+            done(err);
+          });
+        }
+      }
+    } catch (e) {
+      try {
+        if (observerId) pipeline.remove_log_observer(observerId);
+      } catch {
+        /* ignore */
+      }
+      job.cleanup = null;
+      stopJobMonitor(job);
+      jobRegistry.jobs.delete(job.job_id);
+      throw new ToolError('command_failed', `Could not start build: ${e?.message ?? e}`);
+    }
+    return { ...jobPublic(job), started: true };
+  })();
+}
+
+function runCommandKindName(kind) {
+  return ['unknown', 'application', 'utility', 'test', 'benchmark', 'user_defined'][kind] ?? String(kind);
+}
+
+function fetchRunCommands(ctx) {
+  return new Promise((resolve, reject) => {
+    let rm;
+    try {
+      rm = Ide.RunManager.from_context(ctx);
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    rm.list_commands_async(null, (_source, res) => {
+      try {
+        const model = rm.list_commands_finish(res);
+        const items = [];
+        if (model) {
+          const n = model.get_n_items();
+          for (let i = 0; i < n; i++) {
+            const cmd = model.get_item(i);
+            if (cmd) items.push(cmd);
+          }
+        }
+        resolve(items);
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
+function discoverDefaultRunCommand(ctx) {
+  return new Promise((resolve, reject) => {
+    let rm;
+    try {
+      rm = Ide.RunManager.from_context(ctx);
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    rm.discover_run_command_async(null, (_source, res) => {
+      try {
+        resolve(rm.discover_run_command_finish(res));
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
+function describeRunCommand(cmd) {
+  let argv = null;
+  let environ = null;
+  let cwd = null;
+  try {
+    const a = cmd.get_argv?.() ?? null;
+    if (a) argv = Array.from(a);
+  } catch {
+    argv = null;
+  }
+  try {
+    const e = cmd.get_environ?.() ?? null;
+    if (e) environ = Array.from(e);
+  } catch {
+    environ = null;
+  }
+  try {
+    cwd = cmd.get_cwd?.() ?? null;
+  } catch {
+    cwd = null;
+  }
+  return {
+    id: cmd.get_id?.() ?? null,
+    display_name: cmd.get_display_name?.() ?? null,
+    kind: runCommandKindName(cmd.get_kind?.() ?? 0),
+    can_default: !!cmd.get_can_default?.(),
+    priority: cmd.get_priority?.() ?? null,
+    argv,
+    cwd,
+    environ,
+  };
+}
+
+async function runCommandsList(app) {
+  const { ctx, root } = requireProject(app);
+  let items;
+  try {
+    items = await fetchRunCommands(ctx);
+  } catch (e) {
+    return {
+      root,
+      count: 0,
+      default_command_id: null,
+      commands: [],
+      error: e?.message ?? String(e),
+    };
+  }
+  let defaultId = null;
+  try {
+    const def = await discoverDefaultRunCommand(ctx);
+    defaultId = def?.get_id?.() ?? null;
+  } catch {
+    defaultId = null;
+  }
+  const commands = items.map((cmd) => {
+    const desc = describeRunCommand(cmd);
+    desc.default = defaultId !== null && desc.id === defaultId;
+    return desc;
+  });
+  return { root, count: commands.length, default_command_id: defaultId, commands };
+}
+
+async function resolveRunCommand(ctx, commandId) {
+  if (typeof commandId === 'string' && commandId.length > 0) {
+    let items;
+    try {
+      items = await fetchRunCommands(ctx);
+    } catch (e) {
+      throw new ToolError('unsupported', `Run commands are not available: ${e?.message ?? e}`);
+    }
+    const match = items.find((cmd) => cmd.get_id?.() === commandId);
+    if (!match) {
+      throw new ToolError('not_found', `Unknown run command: ${commandId}`, {
+        available_commands: items.map((c) => c.get_id?.()).filter(Boolean),
+      });
+    }
+    return match;
+  }
+  let cmd = null;
+  try {
+    cmd = await discoverDefaultRunCommand(ctx);
+  } catch (e) {
+    throw new ToolError('not_found', `No default run command found: ${e?.message ?? e}`);
+  }
+  if (!cmd) throw new ToolError('not_found', 'No default run command found. Set one in Builder or pass command_id.');
+  return cmd;
+}
+
+function prepareRunLauncher(ctx, cmd) {
+  const runContext = new Ide.RunContext();
+  try {
+    cmd.prepare_to_run(runContext, ctx);
+  } catch (e) {
+    throw new ToolError('command_failed', `Cannot prepare run command: ${e?.message ?? e}`);
+  }
+  let workdir = null;
+  try {
+    workdir = ctx.ref_workdir?.()?.get_path?.() ?? null;
+  } catch {
+    workdir = null;
+  }
+  let plannedCwd = null;
+  try {
+    plannedCwd = runContext.get_cwd?.() ?? null;
+  } catch {
+    plannedCwd = null;
+  }
+  if (workdir && (!plannedCwd || plannedCwd === '.' || plannedCwd === '')) {
+    try {
+      runContext.set_cwd(workdir);
+    } catch {
+      /* keep command cwd */
+    }
+  }
+  let launcher;
+  try {
+    launcher = runContext.end();
+  } catch (e) {
+    throw new ToolError('command_failed', `Cannot build run command: ${e?.message ?? e}`);
+  }
+  if (!launcher) throw new ToolError('command_failed', 'Run command did not produce a subprocess launcher.');
+  let argv = [];
+  let cwd = null;
+  try {
+    const a = launcher.get_argv?.() ?? null;
+    if (a) argv = Array.from(a);
+  } catch {
+    argv = [];
+  }
+  try {
+    cwd = launcher.get_cwd?.() ?? null;
+  } catch {
+    cwd = null;
+  }
+  if (!cwd || cwd === '.') {
+    try {
+      cwd = ctx.ref_workdir?.()?.get_path?.() ?? cwd;
+    } catch {
+      /* keep cwd */
+    }
+  }
+  return { launcher, argv, cwd };
+}
+
+function installBeforeRun(ctx) {
+  try {
+    const settings = ctx.ref_settings?.('org.gnome.builder.project') ?? null;
+    if (settings && typeof settings.get_boolean === 'function') {
+      return !!settings.get_boolean('install-before-run');
+    }
+  } catch (e) {
+    log(`install-before-run setting unavailable: ${e?.message ?? e}`);
+  }
+  return true;
+}
+
+function attachJobBuildLog(pipeline, job) {
+  let observerId = 0;
+  const onLog = (_stream, message) => {
+    try {
+      const text = message ?? '';
+      job.output.appendText(text.endsWith('\n') ? text : `${text}\n`);
+    } catch (e) {
+      log(`run build-log observer failed: ${e?.message ?? e}`);
+    }
+  };
+  try {
+    observerId = pipeline.add_log_observer(onLog);
+  } catch (e) {
+    log(`run build log observer unavailable: ${e?.message ?? e}`);
+  }
+  return () => {
+    if (observerId) {
+      try {
+        pipeline.remove_log_observer(observerId);
+      } catch {
+        /* ignore */
+      }
+      observerId = 0;
+    }
+  };
+}
+
+async function runPlan(app, params) {
+  const { ctx, root } = requireProject(app);
+  const commandId = typeof params?.command_id === 'string' && params.command_id.length > 0 ? params.command_id : null;
+  const cmd = await resolveRunCommand(ctx, commandId);
+  const plan = prepareRunLauncher(ctx, cmd);
+  const installFirst = installBeforeRun(ctx);
+  if (installFirst) {
+    const bm = Ide.BuildManager.from_context(ctx);
+    if (bm.get_busy?.()) {
+      throw new ToolError('builder_busy', 'A build or clean operation is already running.');
+    }
+  }
+  let displayName = null;
+  try {
+    displayName = cmd.get_display_name?.() ?? null;
+  } catch {
+    displayName = null;
+  }
+  let kind = null;
+  try {
+    kind = runCommandKindName(cmd.get_kind?.() ?? 0);
+  } catch {
+    kind = null;
+  }
+  return {
+    command_id: cmd.get_id?.() ?? commandId,
+    display_name: displayName,
+    kind,
+    argv: plan.argv,
+    cwd: plan.cwd,
+    install_before_run: installFirst,
+    project_root: root,
+    root,
+  };
+}
+
+function readSubprocessStream(stream, job, onDone) {
+  const pump = () => {
+    stream.read_bytes_async(4096, GLib.PRIORITY_DEFAULT, null, (source, res) => {
+      let bytes = null;
+      try {
+        bytes = source.read_bytes_finish(res);
+      } catch {
+        onDone();
+        return;
+      }
+      if (!bytes) {
+        onDone();
+        return;
+      }
+      try {
+        const raw = bytes.get_data();
+        const data = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+        if (data.length === 0) {
+          onDone();
+          return;
+        }
+        job.output.appendBytes(data);
+      } catch (e) {
+        log(`run output append failed: ${e?.message ?? e}`);
+        onDone();
+        return;
+      }
+      pump();
+    });
+  };
+  pump();
+}
+
+function launchRunProcess(job, plan) {
+  let proc;
+  try {
+    plan.launcher.set_flags(
+      Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE | Gio.SubprocessFlags.STDIN_PIPE
+    );
+    proc = plan.launcher.spawn(null);
+  } catch (e) {
+    return e;
+  }
+  let readersTotal = 0;
+  let readersDone = 0;
+  let procResult = null;
+  let completed = false;
+  const finalize = () => {
+    if (completed || job.state !== 'running') return;
+    completed = true;
+    job.cleanup = null;
+    job.cancel = null;
+    let ifExited = false;
+    let exitCode = null;
+    let ifSignaled = false;
+    let termSig = null;
+    try {
+      ifExited = !!proc.get_if_exited?.();
+      if (ifExited) exitCode = proc.get_exit_status?.() ?? null;
+      ifSignaled = !!proc.get_if_signaled?.();
+      if (ifSignaled) termSig = proc.get_term_sig?.() ?? null;
+    } catch {
+      /* ignore */
+    }
+    if (job.cancel_requested) {
+      finishJob(job, 'cancelled', { exit_code: exitCode, signal: termSig });
+    } else if (procResult?.error || !ifExited || exitCode !== 0 || ifSignaled) {
+      finishJob(job, 'failed', {
+        exit_code: exitCode,
+        signal: termSig,
+        error: procResult?.error?.message ?? (ifSignaled ? `Terminated by signal ${termSig}` : null),
+      });
+    } else {
+      finishJob(job, 'succeeded', { exit_code: exitCode ?? 0, signal: null });
+    }
+  };
+  const maybeFinalize = () => {
+    if (procResult !== null && readersDone >= readersTotal) finalize();
+  };
+  const onReaderDone = () => {
+    readersDone += 1;
+    maybeFinalize();
+  };
+  job.cancel = () => {
+    try {
+      proc.force_exit?.();
+    } catch {
+      /* ignore */
+    }
+  };
+  job.cleanup = () => {
+    try {
+      proc.force_exit?.();
+    } catch {
+      /* ignore */
+    }
+  };
+  try {
+    const streams = [proc.get_stdout_pipe?.(), proc.get_stderr_pipe?.()].filter(Boolean);
+    readersTotal = streams.length;
+    for (const s of streams) readSubprocessStream(s, job, onReaderDone);
+  } catch (e) {
+    log(`cannot read run pipes: ${e?.message ?? e}`);
+    readersTotal = 0;
+  }
+  try {
+    proc.wait_async(null, (_source, res) => {
+      let err = null;
+      try {
+        proc.wait_finish(res);
+      } catch (e) {
+        err = e;
+      }
+      procResult = { error: err };
+      GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
+        finalize();
+        return GLib.SOURCE_REMOVE;
+      });
+      maybeFinalize();
+    });
+  } catch (e) {
+    try {
+      proc.force_exit?.();
+    } catch {
+      /* ignore */
+    }
+    return e;
+  }
+  return null;
+}
+
+async function runStart(app, params) {
+  const { ctx, root } = requireProject(app);
+  const commandId = typeof params?.command_id === 'string' && params.command_id.length > 0 ? params.command_id : null;
+  const expectedArgv = Array.isArray(params?.expected_argv) ? params.expected_argv.map(String) : null;
+  const expectedCwd = typeof params?.expected_cwd === 'string' ? params.expected_cwd : null;
+  const cmd = await resolveRunCommand(ctx, commandId);
+  const plan = prepareRunLauncher(ctx, cmd);
+  if (expectedArgv && JSON.stringify(plan.argv) !== JSON.stringify(expectedArgv)) {
+    throw new ToolError('conflict', 'Run command argv changed since preview.');
+  }
+  if (expectedCwd !== null && plan.cwd !== expectedCwd) {
+    throw new ToolError('conflict', 'Run command cwd changed since preview.');
+  }
+  const installFirst = installBeforeRun(ctx);
+  let bm = null;
+  let pipeline = null;
+  if (installFirst) {
+    bm = Ide.BuildManager.from_context(ctx);
+    if (bm.get_busy?.()) {
+      throw new ToolError('conflict', 'A build or clean operation started since preview.');
+    }
+    pipeline = bm.get_pipeline?.() ?? null;
+  }
+  const actualId = cmd.get_id?.() ?? commandId;
+  let displayName = actualId ?? 'run';
+  try {
+    displayName = cmd.get_display_name?.() ?? displayName;
+  } catch {
+    /* ignore */
+  }
+  const job = createJob(app, root, {
+    kind: 'run',
+    title: displayName,
+    command_id: actualId,
+    display_name: displayName,
+    argv: plan.argv,
+    cwd: plan.cwd,
+    install_before_run: installFirst,
+  });
+  if (!installFirst) {
+    const err = launchRunProcess(job, plan);
+    if (err) {
+      stopJobMonitor(job);
+      jobRegistry.jobs.delete(job.job_id);
+      throw new ToolError('command_failed', `Could not start run command: ${err?.message ?? err}`);
+    }
+    return { ...jobPublic(job), started: true };
+  }
+  if (!pipeline || !pipeline.is_ready?.() || !bm?.get_can_build?.()) {
+    finishJob(job, 'failed', { error: 'Install-before-run requires a ready build pipeline.' });
+    return { ...jobPublic(job), started: true };
+  }
+  let detachLog = attachJobBuildLog(pipeline, job);
+  job.cleanup = () => {
+    if (detachLog) {
+      detachLog();
+      detachLog = null;
+    }
+  };
+  job.cancel = () => {
+    try {
+      bm.cancel?.();
+    } catch {
+      /* ignore */
+    }
+  };
+  try {
+    bm.build_async(Ide.PipelinePhase.INSTALL, null, null, (_source, res) => {
+      let err = null;
+      try {
+        bm.build_finish(res);
+      } catch (e) {
+        err = e;
+      }
+      if (detachLog) {
+        detachLog();
+        detachLog = null;
+      }
+      if (job.state !== 'running') return;
+      if (err) {
+        finishJob(job, job.cancel_requested ? 'cancelled' : 'failed', {
+          error: `Install before run failed: ${err?.message ?? err}`,
+        });
+        return;
+      }
+      const launchErr = launchRunProcess(job, plan);
+      if (launchErr) {
+        finishJob(job, 'failed', { error: `Could not start run command: ${launchErr?.message ?? launchErr}` });
+      }
+    });
+  } catch (e) {
+    if (detachLog) detachLog();
+    stopJobMonitor(job);
+    jobRegistry.jobs.delete(job.job_id);
+    throw new ToolError('command_failed', `Could not start install phase: ${e?.message ?? e}`);
+  }
+  return { ...jobPublic(job), started: true, installing: true };
+}
+
+// ── Terminals (R8) ───────────────────────────────────────────────────────────
+
+const terminalRegistry = new Map();
+let nextTerminalSeq = 1;
+
+function isTerminalPage(page) {
+  return !!(page && typeof page.get_terminal === 'function' && typeof page.has_exited === 'function');
+}
+
+function terminalEntryFor(page) {
+  for (const [id, entry] of terminalRegistry) {
+    if (entry.page === page) return { id, entry };
+  }
+  try {
+    const terminal = page.get_terminal?.() ?? null;
+    if (terminal) {
+      for (const [id, entry] of terminalRegistry) {
+        try {
+          if (entry.page.get_terminal?.() === terminal) return { id, entry };
+        } catch {
+          /* keep scanning */
+        }
+      }
+    }
+  } catch {
+    /* fall through */
+  }
+  const id = `terminal-${nextTerminalSeq++}`;
+  const entry = { page, snapshot: '', cwdHint: null, output: new OutputBuffer(MAX_TERMINAL_OUTPUT_BYTES) };
+  terminalRegistry.set(id, entry);
+  return { id, entry };
+}
+
+function terminalIdFor(page) {
+  return terminalEntryFor(page).id;
+}
+
+function collectTerminalPages(wb) {
+  const ws = wb?.get_current_workspace?.() ?? null;
+  const pages = [];
+  if (ws && typeof ws.foreach_page === 'function') {
+    ws.foreach_page((page) => {
+      if (isTerminalPage(page)) pages.push(page);
+    });
+  }
+  const keep = new Set();
+  for (const page of pages) keep.add(terminalIdFor(page));
+  for (const id of [...terminalRegistry.keys()]) {
+    if (!keep.has(id)) terminalRegistry.delete(id);
+  }
+  return pages;
+}
+
+function terminalReadyNow(page) {
+  let exited = false;
+  try {
+    exited = !!page.has_exited?.();
+  } catch {
+    exited = false;
+  }
+  if (exited) return true;
+  let raw = '';
+  try {
+    raw = page.get_terminal?.()?.get_text_format?.(Vte.Format.TEXT) ?? '';
+  } catch {
+    raw = '';
+  }
+  const lines = raw
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/, ''))
+    .filter((line) => line.length > 0);
+  const last = lines[lines.length - 1] ?? '';
+  return /[$#%>]$/.test(last);
+}
+
+async function waitTerminalReady(page, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  let ready = terminalReadyNow(page);
+  while (!ready && Date.now() < deadline) {
+    await new Promise((resolve) => {
+      GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
+        resolve();
+        return GLib.SOURCE_REMOVE;
+      });
+    });
+    ready = terminalReadyNow(page);
+  }
+  if (ready && !(page.has_exited?.() ?? false)) {
+    await new Promise((resolve) => {
+      GLib.timeout_add(GLib.PRIORITY_DEFAULT, 180, () => {
+        resolve();
+        return GLib.SOURCE_REMOVE;
+      });
+    });
+  }
+}
+
+function terminalInfo(root, page) {
+  const reg = terminalEntryFor(page);
+  const entry = reg.entry;
+  const terminal = page.get_terminal?.() ?? null;
+  let cwd = null;
+  try {
+    const uri = page.get_current_directory_uri?.() ?? null;
+    if (uri) {
+      try {
+        const gfile = Gio.File.new_for_uri(uri);
+        cwd = gfile.get_path?.() ?? null;
+      } catch {
+        cwd = null;
+      }
+      if (!cwd) {
+        const match = /^file:\/\/[^/]*(\/.*)$/.exec(uri);
+        if (match) {
+          try {
+            cwd = decodeURIComponent(match[1]);
+          } catch {
+            cwd = match[1];
+          }
+        }
+      }
+    }
+  } catch {
+    cwd = null;
+  }
+  if (!cwd) {
+    try {
+      const f = page.get_file_or_directory?.() ?? null;
+      cwd = f?.get_path?.() ?? null;
+    } catch {
+      cwd = null;
+    }
+  }
+  if (cwd) entry.cwdHint = cwd;
+  else cwd = entry.cwdHint || root;
+  let title = '';
+  try {
+    title = page.get_title?.() ?? '';
+  } catch {
+    title = '';
+  }
+  let running = true;
+  try {
+    running = !page.has_exited?.();
+  } catch {
+    running = true;
+  }
+  let columns = null;
+  let rows = null;
+  try {
+    columns = terminal?.get_column_count?.() ?? null;
+    rows = terminal?.get_row_count?.() ?? null;
+  } catch {
+    columns = null;
+    rows = null;
+  }
+  return {
+    terminal_id: reg.id,
+    title: title || 'Terminal',
+    cwd,
+    running,
+    columns,
+    rows,
+  };
+}
+
+function findTerminal(app, terminalId) {
+  if (typeof terminalId !== 'string' || terminalId.length === 0) {
+    throw new ToolError('invalid_params', 'terminal_id must be a non-empty string.');
+  }
+  const { wb, root } = requireProject(app);
+  for (const page of collectTerminalPages(wb)) {
+    if (terminalIdFor(page) === terminalId) {
+      const entry = terminalRegistry.get(terminalId);
+      return { wb, root, page, terminal: page.get_terminal?.() ?? null, id: terminalId, entry };
+    }
+  }
+  throw new ToolError('not_found', `No terminal with id ${terminalId}.`);
+}
+
+function terminalList(app) {
+  const { wb, root } = requireProject(app);
+  const pages = collectTerminalPages(wb);
+  const terminals = pages.map((page) => terminalInfo(root, page));
+  return { count: terminals.length, terminals, project_root: root };
+}
+
+function terminalGet(app, params) {
+  const { root, page } = findTerminal(app, params?.terminal_id);
+  return terminalInfo(root, page);
+}
+
+function terminalOpen(app, params) {
+  return (async () => {
+  const { ctx, root } = requireProject(app);
+  const input = params?.cwd;
+  let cwd = root;
+  if (input !== undefined) {
+    if (typeof input !== 'string' || input.length === 0) {
+      throw new ToolError('invalid_params', 'cwd must be a non-empty string.');
+    }
+    const resolved = resolveMutationPath(root, input, { allowRoot: true, mustExist: true });
+    if (!GLib.file_test(resolved.path, GLib.FileTest.IS_DIR)) {
+      throw new ToolError('invalid_params', `cwd is not a directory: ${resolved.rel || '.'}`);
+    }
+    cwd = resolved.path;
+  }
+  const wb = requireWorkbench(app);
+  const ws = wb.get_current_workspace?.() ?? null;
+  if (!ws) throw new ToolError('not_found', 'No Builder workspace is open.');
+  let shell = '/bin/bash';
+  try {
+    shell = GLib.getenv('SHELL') || '/bin/bash';
+  } catch {
+    shell = '/bin/bash';
+  }
+  let runCommand;
+  let launcher;
+  let page;
+  try {
+    runCommand = new Ide.RunCommand();
+    runCommand.set_display_name?.('Terminal');
+    runCommand.set_cwd(cwd);
+    try {
+      runCommand.argv = [shell, '-l'];
+    } catch (e) {
+      log(`terminal argv property failed: ${e?.message ?? e}`);
+      runCommand.set_argv([shell, '-l']);
+    }
+    try {
+      runCommand.setenv?.(
+        'PROMPT_COMMAND',
+        "printf '\\033]7;file://localhost%s\\033\\\\' \"$PWD\""
+      );
+    } catch (e) {
+      log(`terminal PROMPT_COMMAND setup failed: ${e?.message ?? e}`);
+    }
+    launcher = Ide.TerminalLauncher.new(ctx, runCommand);
+    page = new Ide.TerminalPage({
+      'respawn-on-exit': false,
+      'manage-spawn': true,
+      launcher,
+      visible: true,
+    });
+  } catch (e) {
+    throw new ToolError('unsupported', `Cannot create terminal page: ${e?.message ?? e}`);
+  }
+  let position = null;
+  try {
+    const current = ws.get_most_recent_page?.() ?? null;
+    position = current?.get_position?.() ?? new Panel.Position();
+  } catch {
+    position = new Panel.Position();
+  }
+  try {
+    ws.add_page(page, position);
+    page.raise?.();
+    page.grab_focus?.();
+  } catch (e) {
+    throw new ToolError('command_failed', `Cannot add terminal page: ${e?.message ?? e}`);
+  }
+  terminalEntryFor(page).entry.cwdHint = cwd;
+  await waitTerminalReady(page, 2500);
+  const info = terminalInfo(root, page);
+  page = null;
+  launcher = null;
+  runCommand = null;
+  return { opened: true, ...info };
+  })();
+}
+
+function refreshTerminalOutput(page, state) {
+  const terminal = page.get_terminal?.() ?? null;
+  if (!terminal) return;
+  let text = '';
+  try {
+    text = terminal.get_text_format(Vte.Format.TEXT) ?? '';
+  } catch (e) {
+    try {
+      text = terminal.get_text_format(0) ?? '';
+    } catch {
+      text = '';
+    }
+  }
+  text = text.replace(/[ \t]+$/gm, '').replace(/\n+$/, '');
+  if (text === state.snapshot) return;
+  if (state.snapshot.length === 0) {
+    state.output.appendText(text);
+  } else if (text.length > state.snapshot.length && text.startsWith(state.snapshot)) {
+    state.output.appendText(text.slice(state.snapshot.length));
+  } else {
+    let common = 0;
+    const min = Math.min(text.length, state.snapshot.length);
+    while (common < min && text.charCodeAt(common) === state.snapshot.charCodeAt(common)) common += 1;
+    if (common < text.length) state.output.appendText(text.slice(common));
+  }
+  state.snapshot = text;
+}
+
+function terminalRead(app, params) {
+  const { root, page, entry } = findTerminal(app, params?.terminal_id);
+  if (!entry) throw new ToolError('not_found', `No terminal with id ${params?.terminal_id}.`);
+  const state = entry;
+  refreshTerminalOutput(page, state);
+  const info = terminalInfo(root, page);
+  const cursor = params?.cursor === undefined ? 0 : params.cursor;
+  const maxBytes = params?.max_bytes === undefined ? 65536 : params.max_bytes;
+  if (!Number.isInteger(maxBytes) || maxBytes < 4 || maxBytes > 1048576) {
+    throw new ToolError('invalid_params', 'max_bytes must be an integer between 4 and 1048576.');
+  }
+  let read;
+  try {
+    read = state.output.readText(cursor, maxBytes);
+  } catch (e) {
+    if (e instanceof ToolError) throw e;
+    throw new ToolError('invalid_params', e?.message ?? String(e));
+  }
+  return {
+    ...info,
+    text: read.text,
+    cursor: read.nextCursor,
+    next_cursor: read.nextCursor,
+    bytes_read: read.bytesRead,
+    dropped: read.dropped,
+    dropped_bytes: read.droppedBytes,
+    truncated: read.hasMore,
+    has_more: read.hasMore,
+    eof: !info.running && read.nextCursor >= state.output.end,
+    output_start_cursor: read.outputStartCursor,
+    output_end_cursor: read.outputEndCursor,
+  };
+}
+
+function terminalResize(app, params) {
+  const { root, page, terminal, entry } = findTerminal(app, params?.terminal_id);
+  const columns = params?.columns;
+  const rows = params?.rows;
+  if (!Number.isInteger(columns) || columns < 1 || columns > 500) {
+    throw new ToolError('invalid_params', 'columns must be an integer between 1 and 500.');
+  }
+  if (!Number.isInteger(rows) || rows < 1 || rows > 500) {
+    throw new ToolError('invalid_params', 'rows must be an integer between 1 and 500.');
+  }
+  if (!terminal) throw new ToolError('unsupported', 'Terminal widget is not available.');
+  try {
+    terminal.set_size(columns, rows);
+  } catch (e) {
+    throw new ToolError('command_failed', `Could not resize terminal: ${e?.message ?? e}`);
+  }
+  if (entry) entry.lastResizeAt = Date.now();
+  let actualColumns = columns;
+  let actualRows = rows;
+  try {
+    actualColumns = terminal.get_column_count?.() ?? columns;
+    actualRows = terminal.get_row_count?.() ?? rows;
+  } catch {
+    /* keep requested */
+  }
+  const info = terminalInfo(root, page);
+  return { resized: true, terminal_id: info.terminal_id, columns: actualColumns, rows: actualRows, running: info.running };
+}
+
+async function terminalInput(app, params) {
+  const { root, page, terminal, entry } = findTerminal(app, params?.terminal_id);
+  const payload = params?.payload;
+  if (typeof payload !== 'string') {
+    throw new ToolError('invalid_params', 'payload must be a string.');
+  }
+  await waitTerminalReady(page, 8000);
+  const sinceResize = entry?.lastResizeAt ? Date.now() - entry.lastResizeAt : 1000;
+  if (sinceResize < 400) {
+    await new Promise((resolve) => {
+      GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400 - sinceResize, () => {
+        resolve();
+        return GLib.SOURCE_REMOVE;
+      });
+    });
+  }
+  const info = terminalInfo(root, page);
+  if (!info.running) throw new ToolError('conflict', `Terminal ${info.terminal_id} has exited.`);
+  if (params?.expected_cwd !== undefined && info.cwd !== params.expected_cwd) {
+    throw new ToolError('conflict', 'Terminal cwd changed since preview.');
+  }
+  if (!terminal) throw new ToolError('unsupported', 'Terminal widget is not available.');
+  const encoded = new TextEncoder().encode(payload);
+  try {
+    terminal.feed_child(encoded);
+  } catch (e) {
+    throw new ToolError('command_failed', `Could not send terminal input: ${e?.message ?? e}`);
+  }
+  const bytes = encoded.length;
+  return { sent: true, terminal_id: info.terminal_id, cwd: info.cwd, bytes };
+}
+
+function terminalClose(app, params) {
+  let found = findTerminal(app, params?.terminal_id);
+  const info = terminalInfo(found.root, found.page);
+  let page = found.page;
+  const id = found.id;
+  terminalRegistry.delete(id);
+  try {
+    page.force_close();
+  } catch (e) {
+    throw new ToolError('command_failed', `Could not close terminal: ${e?.message ?? e}`);
+  }
+  page = null;
+  found = null;
+  system.gc();
+  return { closed: true, terminal_id: info.terminal_id, title: info.title, cwd: info.cwd };
+}
+
 // ── Dispatch & D-Bus export ───────────────────────────────────────────────────
 
 const HANDLERS = {
@@ -1974,6 +3597,23 @@ const HANDLERS = {
   FileCreate: (app, params) => fileCreate(app, params),
   FileRename: (app, params) => fileRename(app, params),
   FileDelete: (app, params) => fileDelete(app, params),
+  BuildTargetsList: (app) => buildTargetsList(app),
+  BuildPlan: (app, params) => buildPlan(app, params),
+  BuildStart: (app, params) => buildStart(app, params),
+  RunCommandsList: (app) => runCommandsList(app),
+  RunPlan: (app, params) => runPlan(app, params),
+  RunStart: (app, params) => runStart(app, params),
+  JobsList: () => jobsList(),
+  JobGet: (app, params) => jobGet(params),
+  JobRead: (app, params) => jobRead(params),
+  JobCancel: (app, params) => jobCancel(app, params),
+  TerminalList: (app) => terminalList(app),
+  TerminalGet: (app, params) => terminalGet(app, params),
+  TerminalOpen: (app, params) => terminalOpen(app, params),
+  TerminalRead: (app, params) => terminalRead(app, params),
+  TerminalResize: (app, params) => terminalResize(app, params),
+  TerminalInput: (app, params) => terminalInput(app, params),
+  TerminalClose: (app, params) => terminalClose(app, params),
   DiagnosticsGet: (app, params) => diagnosticsGet(app, params),
 };
 

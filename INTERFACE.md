@@ -65,25 +65,27 @@ Capabilities depend on language support present in Builder; unsupported requests
 ## R7 — Build, run & jobs
 | Tool | Kind | Behavior |
 | --- | --- | --- |
-| `build_targets_list` | read | Build configs/targets Builder discovered, with default markers. |
-| `build_start` | mutate | Build (or rebuild) a target; returns `job_id` immediately. |
-| `build_clean` | mutate | Clean build artifacts for a target; returns `job_id`. |
-| `run_commands_list` | read | Discovered run commands with ids/names. |
-| `run_start` | mutate | Run a command by id (or default); returns `job_id`. |
-| `jobs_list` | read | Active/recent jobs: kind, state, exit status, cursor range. |
-| `job_read` | read | Incremental output from `cursor` plus state; `max_bytes` caps each chunk and returns `next_cursor`. |
-| `job_cancel` | mutate | Cancel a build/run job. |
+| `build_targets_list` | read | Build configs/targets Builder discovered, with default markers, current config and `build` flags. |
+| `build_start` | mutate | Build `target?` (or rebuild when `rebuild:true`); returns `job_id` immediately. |
+| `build_clean` | mutate | Clean project build artifacts; returns `job_id`. Target clean returns `unsupported`. |
+| `run_commands_list` | read | Discovered run commands (`id`, `display_name`, argv, cwd) and `default_command_id`. |
+| `run_start` | mutate | Run `command_id?` (default when omitted); honors project `install-before-run`; returns `job_id`. |
+| `jobs_list` | read | Active/recent jobs: `kind` (`build`/`clean`/`run`), `state`, `exit_code`, target/command, cursor range. |
+| `job_read` | read | Incremental output from `cursor` plus state; `max_bytes` caps each chunk and returns `next_cursor`, `eof`, `truncated`, `dropped`/`dropped_bytes`. |
+| `job_cancel` | mutate | Cancel a running job; finished job returns `conflict`. |
 
-Long operations never block an MCP request; state is polled with cursors.
+Long operations never block an MCP request; state is polled with cursors. Job states: `running`, `succeeded`, `failed`, `cancelled`, `interrupted`. Each job keeps a 1 MiB output ring; old bytes trim and reads before `cursor_start` report `dropped`. Project switch/close marks running jobs `interrupted`. `build_start`/`run_start` previews show phase, target/command, argv and cwd; drift since proposal returns `conflict`. `build_clean` is project-wide only (Builder pipeline clean has no target argument). `build_targets_list` reports the live pipeline build system (`Meson` here).
 ## R8 — Terminal
 | Tool | Kind | Behavior |
 | --- | --- | --- |
 | `terminal_list` | read | Open Builder terminals: id, cwd, title, running state. |
-| `terminal_open` | nav | Open a terminal panel (optional cwd); returns its id. |
-| `terminal_read` | read | Incremental output from a cursor plus running state. |
-| `terminal_resize` | nav | Resize the PTY view. |
-| `terminal_input` | mutate | Send text/keys; preview shows exact text and cwd. |
-| `terminal_close` | mutate | Close a terminal, ending its process. |
+| `terminal_open` | nav | Open a terminal page (optional cwd inside project root); returns id, cwd, columns/rows. |
+| `terminal_read` | read | Incremental output from `cursor` plus running state; `max_bytes` caps each chunk, 512 KiB ring with `dropped`/`dropped_bytes`. |
+| `terminal_resize` | nav | Resize the PTY grid (`columns`, `rows`); best-effort, Builder layout may re-assert allocation. |
+| `terminal_input` | mutate | Send `text` + `keys` (`enter`, `tab`, `escape`, arrows, `home`/`end`, `ctrl-*`); preview shows exact payload, bytes and cwd; cwd drift returns `conflict` with no input sent. |
+| `terminal_close` | mutate | Close a terminal page, ending its process. |
+
+Only Builder terminal pages of the active project are listed; terminals are scoped by project root and closed pages return `not_found`. `terminal_open` rejects cwd outside the project with `not_in_project`.
 ## R9 — Version control
 | Tool | Kind | Behavior |
 | --- | --- | --- |

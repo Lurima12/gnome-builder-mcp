@@ -307,13 +307,13 @@ test('bridge errors map to documented error codes and details', async () => {
   }
 });
 
-test('tools/list exposes M1, M2 and approval tools with correct annotations', async () => {
+test('tools/list exposes M1-M3 and approval tools with correct annotations', async () => {
   const env = await setup(async () => ({}));
   try {
     const listed = await env.client.listTools();
     const names = listed.tools.map((tool) => tool.name).sort();
     const expected = [
-      ...TOOL_REGISTRY.filter((entry) => entry.milestone === 'M1' || entry.milestone === 'M2').map(
+      ...TOOL_REGISTRY.filter((entry) => ['M1', 'M2', 'M3'].includes(entry.milestone)).map(
         (entry) => entry.name
       ),
       'approval_apply',

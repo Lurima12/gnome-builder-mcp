@@ -118,3 +118,31 @@ test('M2 registry slice is exactly the R4 mutating tools', () => {
   );
   assert.ok(m2.every((entry) => entry.kind === 'mutate' && entry.requirement === 'R4'));
 });
+
+test('M3 registry slice is exactly R7 jobs and R8 terminal tools', () => {
+  const m3 = TOOL_REGISTRY.filter((entry) => entry.milestone === 'M3');
+  assert.deepEqual(
+    m3.map((entry) => entry.name).sort(),
+    [
+      'build_clean',
+      'build_start',
+      'build_targets_list',
+      'job_cancel',
+      'job_read',
+      'jobs_list',
+      'run_commands_list',
+      'run_start',
+      'terminal_close',
+      'terminal_input',
+      'terminal_list',
+      'terminal_open',
+      'terminal_read',
+      'terminal_resize',
+    ]
+  );
+  assert.ok(m3.every((entry) => entry.requirement === 'R7' || entry.requirement === 'R8'));
+  assert.equal(TOOL_KINDS.terminal_open, 'nav');
+  assert.equal(TOOL_KINDS.terminal_resize, 'nav');
+  assert.equal(TOOL_KINDS.terminal_input, 'mutate');
+  assert.equal(TOOL_KINDS.build_start, 'mutate');
+});

@@ -35,7 +35,6 @@ const APPLY_PASSTHROUGH_CODES = new Set([
   'conflict',
   'not_connected',
   'timeout',
-  'builder_busy',
   'internal',
   'approval_expired',
 ]);
