@@ -1,4 +1,5 @@
 import { BridgeCallError } from '../bridge/client.js';
+import { ToolCallError } from '../errors.js';
 
 export interface ToolTextResult {
   [key: string]: unknown;
@@ -33,6 +34,9 @@ export function toolError(code: string, message: string, details?: unknown): Too
 
 export function mapToolError(error: unknown): ToolTextResult {
   if (error instanceof BridgeCallError) {
+    return errorResult({ code: error.code, message: error.message, details: error.details });
+  }
+  if (error instanceof ToolCallError) {
     return errorResult({ code: error.code, message: error.message, details: error.details });
   }
   const message = error instanceof Error ? error.message : String(error);

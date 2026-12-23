@@ -15,3 +15,12 @@ export function navAnnotations(): {
 } {
   return { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 }
+
+export function mutateAnnotations(): {
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+} {
+  return { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
+}

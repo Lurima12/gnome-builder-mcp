@@ -16,13 +16,14 @@
 Resolved in M0: plugin install path = user plugin dir (no Flatpak extension needed); sandbox ownership of `org.gnome.Builder.Mcp`; Node 26 runs MCP SDK 1.32.3 + `dbus-next` 0.10.2 (D2); MCP client strips `DBUS_SESSION_BUS_ADDRESS`, so the server falls back to `$XDG_RUNTIME_DIR/bus` with a 2 s connect timeout. GJS API reachability above the ping is expected from the public headers/GIR but still confirmed per tool in its milestone.
 
 Verified at runtime in M1 (GJS, Builder 50.0): `Ide.Application.get_active_workbench()`, `workbench.open_at_async(file, hint, line, offset, flags, Panel.Position, cancellable, cb)` (`hint` `"editorui"`, non-null `Panel.Position`), `IdeWorkbench.get_project_info`, `IdeWorkspace` pages/panels, `IdeBufferManager.foreach`, `IdeBuffer` content/iter/change count/state, `IdeDiagnosticsManager.from_context().get_diagnostics_for_file/for_buffer`; `IdeBuildManager.list_targets_async` returns null (project reports build system `fallback`). Diagnostics may carry no column (codespell) → `column: null`. `BufferRead` uses live buffers when open via `foreach` lookup and reads disk otherwise without opening pages; the server runs `flatpak run org.gnome.Builder --project <abs>` and polls `Ping` when `OpenProject` reports `not_connected`.
+Verified at runtime in M2 (GJS, Builder 50.0): `BufferSnapshot` (change count, SHA-256 content hash, dirty/changed_on_disk, selection, `get_can_undo`/`get_can_redo`, formatter availability/options), batch GtkTextBuffer edits inside `begin_user_action`/`end_user_action`, `IdeEditorPage.save_async`/`discard_changes_async`, `Ide.Buffer.format_selection_async` + `Ide.FormatterOptions` (GNU fallback clang-format worked), page `force_close` + drop JS wrappers + `system.gc()` + wait for buffer unload (no criticals), `Ide.Project.rename_file_async`, `Gio.File.create/delete`. `builder_open_project` in a running Builder needs `Ide.PrimaryWorkspace.$gtype`; passing numeric `0` / `G_TYPE_NONE` fails GJS GType checks. `ide_buffer_save_file_async` has an out-param; save uses the editor page path instead.
 
 ## Capability audit (M0.3, from Builder 50.0 source + installed public headers)
 | Req | Public libide surface found | Status / risk |
 | --- | --- | --- |
 | R2 | `ide_workbench_get_project_info`, `ide_workbench_get_current_workspace`, `ide_workspace_foreach_page`, `ide_workbench_open_async`, `ide_context_ref_workdir`; `IdeProjectInfo` fields | covered; `project_files` via Gio inside root |
 | R3 | `ide_buffer_manager_foreach/find_buffer`, `ide_buffer_dup_content`, `ide_buffer_get_change_count`, `changed_on_volume`, `get_read_only`, `get_language_id` | covered; **use `foreach`**: `find_buffer` is annotated transfer-full but returns a borrowed pointer, so GJS unrefs and destroys live buffers (Builder crash, reproduced M1.1); reads never open pages |
-| R4 | `IdeTextEdit` + `ide_buffer_manager_apply_edits_async` (auto-saves → **not used**), GtkTextBuffer edits on `IdeBuffer` with `ide_buffer_get_iter_at_location`, `ide_buffer_save_file_async`, `save_all_async`, `ide_buffer_format_selection_async`, `IdeEditorPage.discard_changes`; file ops via Gio; `ide_project_rename_file_async` | covered; per-buffer reload API to confirm in M2 |
+| R4 | `IdeTextEdit` + `ide_buffer_manager_apply_edits_async` (auto-saves → **not used**), GtkTextBuffer edits on `IdeBuffer`, `IdeEditorPage.save_async`/`discard_changes_async`, `Ide.Buffer.format_selection_async` + `Ide.FormatterOptions`, undo/redo, page `force_close`, `Ide.Project.rename_file_async`; file ops via Gio | covered and verified live M2; server previews/diffs, plugin re-validates expected change count/hash/text before writing; dirty open buffers block rename/delete |
 | R5 | `ide_diagnostics_manager_get_diagnostics_for_file/get_busy/rediagnose` + change signals | covered |
 | R6 | `ide_search_engine_search_async` returns opaque `IdeSearchResult`s; `ide_buffer_get_symbol_resolvers` + `IdeSymbolResolver` lookup; `ide_buffer_code_action_query_async` + `IdeCodeAction.execute_async`; `ide_buffer_get_rename_provider`; `ide_lsp_client_call_async` but clients are owned by private language plugins | partial; project-wide search/symbols likely plugin-side scan; confirm M4 |
 | R7 | `ide_build_manager_{list_targets,build,rebuild,clean,cancel}_async`, `ide_run_manager_{list_commands,run,cancel}_async`, `IdeRunCommand` argv/cwd; `IdeBuildLog` exists | actions covered; incremental output capture design confirmed M3 |
@@ -57,15 +58,15 @@ No binary assets or credentials.
 ## Request flow
 1. Client calls an MCP tool → server validates against the shared schema and looks up its classification.
 2. Read/nav tool → bridge call → libide → JSON result. Free.
-3. Mutate tool, server mode: server queries current state for a preview (buffer text/change count, file stat, build target, git state, settings value), stores the pending action with canonical-params hash, state binding and expiry, returns `approval_required`.
-4. `approval_apply`: re-check TTL and binding; on match execute the bridge call; drift returns `conflict`. The pending entry is removed before execution (single use).
+3. Mutate tool, server mode: server `prepare` resolves the target, enforces C6 path scope, reads live state, builds a truthful preview (unified diff for edits/reload/close; exact paths/content for files; scope/options for format) and binding; stores `{tool, params, preview, binding, expires_at}` in `ApprovalEngine` and returns `approval_required`. Nothing is executed. `dry_run` returns the preview only; client mode executes directly.
+4. `approval_apply`: engine consumes the id once (TTL enforced), server re-runs `prepare`, compares binding, and the plugin re-checks expected change count/hash (and `expected_text` for edits) before writing; drift returns `stale_edit`/`conflict` with zero writes.
 5. Job tools (`build_start`, `build_clean`, `run_start`, etc.) return a `job_id`; output is read by cursor from ring buffers.
 
 ## State & conflicts
 - Plugin holds live jobs and output buffers; if Builder exits they vanish and jobs report `interrupted`/`lost`.
-- Proposals and pending approvals live in MCP server memory; a server restart drops them (safe).
-- Binding tokens: buffers → change count + content hash; files → existence + size + mtime + inode; project/VCS/build → active project root + relevant state snapshot.
-- Switching projects invalidates pending actions tied to the previous project.
+- Approvals live in MCP server memory (`mcp-server/src/approval.ts`, `ApprovalEngine`); a server restart drops them (safe). `src/diff.ts` builds line-based unified diffs with explicit `diff_truncated`.
+- Binding tokens: buffers → `buffer_id`, change count, SHA-256 content hash, dirty/changed_on_disk/read_only; files → existence + size + mtime + inode (+ SHA-256 for reload preview); file rename/delete also bind an open buffer snapshot; all include active project root.
+- Opening another project via `builder_open_project` clears pending approvals; any unnoticed project switch fails binding with `stale_edit`/`conflict`. R4 close/unload uses page `force_close`, releases JS wrappers, `system.gc()` and waits for buffer removal; no double-dispose warnings.
 
 ## Packaging & install
 - Install path (verified M0.1): Builder scans `$XDG_DATA_HOME/gnome-builder/plugins` in Flatpak, i.e. host `~/.var/app/org.gnome.Builder/data/gnome-builder/plugins/`. The repo `plugin/` dir is symlinked (dev) or copied (install) there; `.plugin` has `Loader=gjs`, `X-Builder-ABI=50`. No Flatpak extension or permission change is needed. The declared extension point `org.gnome.Builder.Plugin` remains an unused alternative.
@@ -85,10 +86,10 @@ No binary assets or credentials.
 
 ## Organization
 ```
-plugin/                      .plugin metadata, GJS bridge (M1 read/nav methods)
-mcp-server/src/{tools,bridge,approval,config}.ts, launcher.ts, registry.ts
-mcp-server/test/             unit tests (mock bridge)
-mcp-server/scripts/          bench, smoke
+plugin/                      .plugin metadata, GJS bridge (M1 read/nav + M2 R4 write methods)
+mcp-server/src/{approval,diff,errors,config,registry,launcher}.ts, tools/*.ts, bridge/
+mcp-server/test/             unit tests (mock bridge; approval/diff/R4/C1–C6)
+mcp-server/scripts/          bench-reads, bench-writes, smoke-reads, smoke-mutate, smoke-open-project
 scripts/                     install, uninstall, dev loop (M6)
 ```
 License for personal use is not chosen yet; review before sharing (Builder is GPL-3.0-or-later with mixed LGPL/MIT components).

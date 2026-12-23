@@ -97,3 +97,24 @@ test('M1 registry slice is exactly the read-only core', () => {
   );
   assert.ok(m1.every((entry) => entry.kind === 'read' || entry.kind === 'nav'));
 });
+
+test('M2 registry slice is exactly the R4 mutating tools', () => {
+  const m2 = TOOL_REGISTRY.filter((entry) => entry.milestone === 'M2');
+  assert.deepEqual(
+    m2.map((entry) => entry.name).sort(),
+    [
+      'buffer_apply_edits',
+      'buffer_close',
+      'buffer_format',
+      'buffer_redo',
+      'buffer_reload',
+      'buffer_save',
+      'buffer_save_all',
+      'buffer_undo',
+      'file_create',
+      'file_delete',
+      'file_rename',
+    ]
+  );
+  assert.ok(m2.every((entry) => entry.kind === 'mutate' && entry.requirement === 'R4'));
+});

@@ -307,19 +307,33 @@ test('bridge errors map to documented error codes and details', async () => {
   }
 });
 
-test('tools/list exposes exactly the M1 tools with correct annotations', async () => {
+test('tools/list exposes M1, M2 and approval tools with correct annotations', async () => {
   const env = await setup(async () => ({}));
   try {
     const listed = await env.client.listTools();
     const names = listed.tools.map((tool) => tool.name).sort();
-    const expected = TOOL_REGISTRY.filter((entry) => entry.milestone === 'M1')
-      .map((entry) => entry.name)
-      .sort();
+    const expected = [
+      ...TOOL_REGISTRY.filter((entry) => entry.milestone === 'M1' || entry.milestone === 'M2').map(
+        (entry) => entry.name
+      ),
+      'approval_apply',
+      'approval_discard',
+      'approval_list',
+    ].sort();
     assert.deepEqual(names, expected);
 
     for (const tool of listed.tools) {
       const entry = TOOL_REGISTRY.find((item) => item.name === tool.name);
-      assert.ok(entry);
+      if (!entry) {
+        if (tool.name === 'approval_list') {
+          assert.equal(tool.annotations?.readOnlyHint, true);
+          assert.match(tool.description ?? '', /^Read-only/);
+        } else {
+          assert.equal(tool.annotations?.readOnlyHint, false, tool.name);
+          assert.match(tool.description ?? '', /^Approval action/);
+        }
+        continue;
+      }
       if (entry.kind === 'read') {
         assert.equal(tool.annotations?.readOnlyHint, true, tool.name);
         assert.match(tool.description ?? '', /^Read-only/);
@@ -327,6 +341,10 @@ test('tools/list exposes exactly the M1 tools with correct annotations', async (
         assert.equal(tool.annotations?.readOnlyHint, false, tool.name);
         assert.equal(tool.annotations?.destructiveHint, false, tool.name);
         assert.match(tool.description ?? '', /^Navigation/);
+      } else if (entry.kind === 'mutate') {
+        assert.equal(tool.annotations?.readOnlyHint, false, tool.name);
+        assert.equal(tool.annotations?.destructiveHint, true, tool.name);
+        assert.match(tool.description ?? '', /^Mutating/);
       }
     }
   } finally {

@@ -7,6 +7,7 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Ide from 'gi://Ide';
 import Panel from 'gi://Panel';
+import system from 'system';
 
 const BUS_NAME = 'org.gnome.Builder.Mcp';
 const OBJECT_PATH = '/org/gnome/Builder/Mcp';
@@ -279,7 +280,7 @@ async function openProject(app, params) {
   info.set_file(gfile);
   info.set_directory(gfile);
   const wb = await new Promise((resolve, reject) => {
-    app.open_project_async(info, 0, null, (_source, res) => {
+    app.open_project_async(info, Ide.PrimaryWorkspace.$gtype, null, (_source, res) => {
       try {
         resolve(app.open_project_finish(res));
       } catch (e) {
@@ -871,7 +872,7 @@ function sliceRange(text, lines, start, end) {
     ? validate(end, 'end', null)
     : { pos: { line: totalLines, column: lastLen + 1 }, offset: text.length };
   if (e.offset < s.offset) throw new ToolError('invalid_range', 'Range end is before start.');
-  return { slice: text.slice(s.offset, e.offset), start: s.pos, end: e.pos };
+  return { slice: text.slice(s.offset, e.offset), start: s.pos, end: e.pos, startOffset: s.offset, endOffset: e.offset };
 }
 
 function prepareRead(text, start, end) {
@@ -1071,6 +1072,646 @@ function bufferRead(app, params) {
     truncated: read.truncated,
     text: read.text,
   };
+}
+
+// ── Buffer snapshots & mutations (R4) ────────────────────────────────────────
+
+function bufferText(buf) {
+  const raw = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), true);
+  return typeof raw === 'string' ? raw : String(raw?.[0] ?? raw ?? '');
+}
+
+function sha256Text(text) {
+  const bytes = new TextEncoder().encode(text);
+  return GLib.compute_checksum_for_bytes(GLib.ChecksumType.SHA256, bytes);
+}
+
+function getEditorPages(wb, buf) {
+  const ws = wb?.get_current_workspace?.() ?? null;
+  const pages = [];
+  if (!ws || typeof ws.foreach_page !== 'function') return pages;
+  const uri = buf?.dup_uri?.() ?? null;
+  ws.foreach_page((page) => {
+    if (pageKind(page) !== 'editor') return;
+    try {
+      const pb = page.get_buffer?.() ?? null;
+      if (!pb) return;
+      if (pb === buf || (uri && pb.dup_uri?.() === uri)) pages.push(page);
+    } catch {
+      /* ignore page */
+    }
+  });
+  return pages;
+}
+
+function getViewFormatOptions(page) {
+  let tabWidth = 8;
+  let insertSpaces = false;
+  let view = null;
+  try {
+    view = page?.get_view?.() ?? null;
+  } catch {
+    view = null;
+  }
+  if (!view) return { tab_width: tabWidth, insert_spaces: insertSpaces };
+  try {
+    const v = view.get_property?.('tab-width');
+    if (typeof v === 'number' && v > 0) tabWidth = v;
+  } catch {
+    /* fall through */
+  }
+  try {
+    const v = view.get_property?.('insert-spaces-instead-of-tabs');
+    if (typeof v === 'boolean') insertSpaces = v;
+  } catch {
+    /* fall through */
+  }
+  try {
+    if (typeof view.tab_width === 'number' && view.tab_width > 0) tabWidth = view.tab_width;
+  } catch {
+    /* ignore */
+  }
+  try {
+    if (typeof view.insert_spaces_instead_of_tabs === 'boolean') {
+      insertSpaces = view.insert_spaces_instead_of_tabs;
+    }
+  } catch {
+    /* ignore */
+  }
+  return { tab_width: tabWidth, insert_spaces: insertSpaces };
+}
+
+function hasFormatter(buf) {
+  try {
+    return !!buf.get_formatter?.();
+  } catch {
+    return false;
+  }
+}
+
+function bufferSnapshotOf(app, root, buf) {
+  const file = buf.get_file?.() ?? null;
+  const abs = file?.get_path?.() ?? null;
+  const text = bufferText(buf);
+  let size = null;
+  try {
+    const content = buf.dup_content();
+    size = content ? content.get_size() : null;
+  } catch {
+    size = null;
+  }
+  const wb = app.get_active_workbench?.() ?? null;
+  const pages = wb ? getEditorPages(wb, buf) : [];
+  const formatOptions = pages.length > 0 ? getViewFormatOptions(pages[0]) : { tab_width: 8, insert_spaces: false };
+  const sel = selectionJson(buf);
+  let canUndo = false;
+  let canRedo = false;
+  try {
+    canUndo = !!(buf.get_can_undo?.() ?? buf.can_undo?.());
+  } catch {
+    canUndo = false;
+  }
+  try {
+    canRedo = !!(buf.get_can_redo?.() ?? buf.can_redo?.());
+  } catch {
+    canRedo = false;
+  }
+  return {
+    buffer_id: buf.dup_uri?.() ?? null,
+    path: abs ? displayPath(root, abs) : null,
+    language: buf.get_language_id?.() ?? null,
+    change_count: buf.get_change_count?.() ?? 0,
+    content_hash: sha256Text(text),
+    size: size ?? text.length,
+    total_lines: splitLinesInfo(text).length,
+    dirty: buf.get_modified?.() ?? false,
+    changed_on_disk: buf.get_changed_on_volume?.() ?? false,
+    read_only: buf.get_read_only?.() ?? false,
+    loading: buf.get_loading?.() ?? false,
+    failed: buf.get_failed?.() ?? false,
+    state: enumName(Ide.BufferState, buf.get_state?.() ?? 0),
+    formatter_available: hasFormatter(buf),
+    can_undo: canUndo,
+    can_redo: canRedo,
+    has_editor_page: pages.length > 0,
+    cursor: sel.cursor,
+    selection: sel.selection,
+    format_options: formatOptions,
+  };
+}
+
+function resolveOpenBuffer(app, params) {
+  const { ctx, root } = requireProject(app);
+  const bm = Ide.BufferManager.from_context(ctx);
+  const wb = requireWorkbench(app);
+  const bufferId = params?.buffer_id;
+  const pathParam = params?.path;
+  if (bufferId === undefined && pathParam === undefined) {
+    throw new ToolError('invalid_params', 'Provide buffer_id or path.');
+  }
+  let file;
+  let rel;
+  let buf;
+  if (bufferId !== undefined) {
+    if (typeof bufferId !== 'string' || bufferId.length === 0) {
+      throw new ToolError('invalid_params', 'buffer_id must be a non-empty string.');
+    }
+    let uriFile;
+    try {
+      uriFile = Gio.File.new_for_uri(bufferId);
+    } catch {
+      throw new ToolError('not_found', `Invalid buffer_id URI: ${bufferId}`);
+    }
+    const abs = uriFile.get_path?.() ?? null;
+    if (!abs) throw new ToolError('not_in_project', 'buffer_id does not refer to a local file.');
+    const resolved = resolveProjectPath(root, abs, { mustExist: false });
+    rel = resolved.rel;
+    file = Gio.File.new_for_path(resolved.path);
+    buf = requireContextBuffer(bm, file);
+    if (!buf) throw new ToolError('not_found', `No open buffer with id ${bufferId}.`);
+  } else {
+    if (typeof pathParam !== 'string' || pathParam.length === 0) {
+      throw new ToolError('invalid_params', 'path must be a non-empty string.');
+    }
+    const resolved = resolveProjectPath(root, pathParam, { mustExist: false });
+    rel = resolved.rel;
+    file = Gio.File.new_for_path(resolved.path);
+    buf = requireContextBuffer(bm, file);
+    if (!buf) throw new ToolError('not_found', `No open buffer for path: ${rel}. Use file_open first.`);
+  }
+  return { ctx, root, wb, file, rel, buf };
+}
+
+function checkBufferGuard(snap, params, code) {
+  if (params?.expected_change_count !== undefined && snap.change_count !== params.expected_change_count) {
+    throw new ToolError(code, 'Buffer change count changed since preview.', {
+      change_count: snap.change_count,
+      expected_change_count: params.expected_change_count,
+    });
+  }
+  if (params?.expected_content_hash !== undefined && snap.content_hash !== params.expected_content_hash) {
+    throw new ToolError(code, 'Buffer content changed since preview.', {
+      change_count: snap.change_count,
+      content_hash: snap.content_hash,
+    });
+  }
+}
+
+function gtOffsetOf(text, jsOffset) {
+  let i = 0;
+  let cp = 0;
+  while (i < jsOffset) {
+    const code = text.codePointAt(i);
+    i += code > 0xffff ? 2 : 1;
+    cp += 1;
+  }
+  return cp;
+}
+
+function bufferSnapshot(app, params) {
+  const { root, buf } = resolveOpenBuffer(app, params);
+  return bufferSnapshotOf(app, root, buf);
+}
+
+async function bufferApplyEdits(app, params) {
+  const { root, buf, rel } = resolveOpenBuffer(app, params);
+  const snap = bufferSnapshotOf(app, root, buf);
+  if (snap.loading) throw new ToolError('builder_busy', `Buffer ${rel} is still loading.`);
+  if (snap.failed) throw new ToolError('command_failed', `Buffer ${rel} failed to load.`);
+  if (snap.read_only) throw new ToolError('unsupported', `Buffer is read-only: ${rel}`);
+  checkBufferGuard(snap, params, 'stale_edit');
+  const edits = params?.edits;
+  if (!Array.isArray(edits) || edits.length === 0) {
+    throw new ToolError('invalid_params', 'edits must be a non-empty array.');
+  }
+  if (edits.length > 1000) throw new ToolError('invalid_params', 'edits must contain at most 1000 entries.');
+  const text = bufferText(buf);
+  if (text.includes('\0')) throw new ToolError('unsupported', 'Binary buffer (contains NUL characters).');
+  const lines = splitLinesInfo(text);
+  const located = [];
+  for (let i = 0; i < edits.length; i++) {
+    const edit = edits[i];
+    if (!edit || typeof edit !== 'object') throw new ToolError('invalid_params', `edits[${i}] must be an object.`);
+    if (typeof edit.new_text !== 'string') {
+      throw new ToolError('invalid_params', `edits[${i}].new_text must be a string.`);
+    }
+    if (edit.expected_text !== undefined && typeof edit.expected_text !== 'string') {
+      throw new ToolError('invalid_params', `edits[${i}].expected_text must be a string.`);
+    }
+    const res = sliceRange(text, lines, edit.start, edit.end);
+    if (edit.expected_text !== undefined && res.slice !== edit.expected_text) {
+      throw new ToolError('stale_edit', `expected_text does not match at edits[${i}].`, {
+        edit_index: i,
+        expected_text: edit.expected_text.slice(0, 200),
+        actual_text: res.slice.slice(0, 200),
+      });
+    }
+    located.push({
+      startOffset: res.startOffset,
+      endOffset: res.endOffset,
+      newText: edit.new_text,
+      index: i,
+    });
+  }
+  const sorted = [...located].sort((a, b) => a.startOffset - b.startOffset || a.index - b.index);
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = sorted[i - 1];
+    const cur = sorted[i];
+    const zeroSame =
+      prev.startOffset === prev.endOffset && cur.startOffset === cur.endOffset && cur.startOffset === prev.startOffset;
+    if (cur.startOffset < prev.endOffset || zeroSame) {
+      throw new ToolError('invalid_range', `edits[${prev.index}] and edits[${cur.index}] overlap.`);
+    }
+  }
+  buf.begin_user_action();
+  try {
+    for (let i = sorted.length - 1; i >= 0; i--) {
+      const e = sorted[i];
+      const gtStart = gtOffsetOf(text, e.startOffset);
+      const gtEnd = gtOffsetOf(text, e.endOffset);
+      const startIter = buf.get_iter_at_offset(gtStart);
+      const endIter = buf.get_iter_at_offset(gtEnd);
+      buf.delete(startIter, endIter);
+      const insIter = buf.get_iter_at_offset(gtStart);
+      buf.insert(insIter, e.newText, -1);
+    }
+  } finally {
+    buf.end_user_action();
+  }
+  const after = bufferSnapshotOf(app, root, buf);
+  return { ...after, edits_applied: edits.length };
+}
+
+function editorPageForBuffer(wb, buf) {
+  const pages = getEditorPages(wb, buf);
+  return pages[0] ?? null;
+}
+
+async function bufferSave(app, params) {
+  const { root, wb, buf, rel } = resolveOpenBuffer(app, params);
+  const snap = bufferSnapshotOf(app, root, buf);
+  if (snap.loading) throw new ToolError('builder_busy', `Buffer ${rel} is still loading.`);
+  if (snap.failed) throw new ToolError('command_failed', `Buffer ${rel} failed to load.`);
+  if (snap.read_only) throw new ToolError('unsupported', `Buffer is read-only: ${rel}`);
+  checkBufferGuard(snap, params, 'conflict');
+  if (snap.changed_on_disk) {
+    throw new ToolError('conflict', `File changed on disk since buffer was loaded: ${rel}`);
+  }
+  const page = editorPageForBuffer(wb, buf);
+  if (!page) throw new ToolError('unsupported', `Buffer is not open in an editor page: ${rel}`);
+  await new Promise((resolve, reject) => {
+    page.save_async(null, (_source, res) => {
+      try {
+        page.save_finish(res);
+        resolve();
+      } catch (e) {
+        reject(e);
+      }
+    });
+  }).catch((e) => {
+    if (e instanceof ToolError) throw e;
+    throw new ToolError('command_failed', `Could not save ${rel}: ${e?.message ?? e}`);
+  });
+  const after = bufferSnapshotOf(app, root, buf);
+  return { saved: true, ...after };
+}
+
+async function bufferReload(app, params) {
+  const { ctx, root, wb, buf, file, rel } = resolveOpenBuffer(app, params);
+  const snap = bufferSnapshotOf(app, root, buf);
+  if (snap.loading) throw new ToolError('builder_busy', `Buffer ${rel} is still loading.`);
+  if (snap.failed) throw new ToolError('command_failed', `Buffer ${rel} failed to load.`);
+  checkBufferGuard(snap, params, 'conflict');
+  const page = editorPageForBuffer(wb, buf);
+  if (page) {
+    await new Promise((resolve, reject) => {
+      page.discard_changes_async(null, (_source, res) => {
+        try {
+          page.discard_changes_finish(res);
+          resolve();
+        } catch (e) {
+          reject(e);
+        }
+      });
+    }).catch((e) => {
+      if (e instanceof ToolError) throw e;
+      throw new ToolError('command_failed', `Could not reload ${rel}: ${e?.message ?? e}`);
+    });
+  } else {
+    const bm = Ide.BufferManager.from_context(ctx);
+    await new Promise((resolve, reject) => {
+      bm.load_file_async(file, Ide.BufferOpenFlags.FORCE_RELOAD, null, null, (_source, res) => {
+        try {
+          bm.load_file_finish(res);
+          resolve();
+        } catch (e) {
+          reject(e);
+        }
+      });
+    }).catch((e) => {
+      if (e instanceof ToolError) throw e;
+      throw new ToolError('command_failed', `Could not reload ${rel}: ${e?.message ?? e}`);
+    });
+  }
+  const bm = Ide.BufferManager.from_context(ctx);
+  const fresh = requireContextBuffer(bm, file) ?? buf;
+  const after = bufferSnapshotOf(app, root, fresh);
+  return { reloaded: true, ...after };
+}
+
+async function bufferFormat(app, params) {
+  const { root, wb, buf, rel } = resolveOpenBuffer(app, params);
+  const snap = bufferSnapshotOf(app, root, buf);
+  if (snap.loading) throw new ToolError('builder_busy', `Buffer ${rel} is still loading.`);
+  if (snap.failed) throw new ToolError('command_failed', `Buffer ${rel} failed to load.`);
+  if (snap.read_only) throw new ToolError('unsupported', `Buffer is read-only: ${rel}`);
+  checkBufferGuard(snap, params, 'conflict');
+  if (!hasFormatter(buf)) throw new ToolError('unsupported', `No formatter is available for: ${rel}`);
+  const page = editorPageForBuffer(wb, buf);
+  const defaults = page ? getViewFormatOptions(page) : { tab_width: 8, insert_spaces: false };
+  const tabWidth = Number.isInteger(params?.tab_width) ? params.tab_width : defaults.tab_width;
+  const insertSpaces = typeof params?.insert_spaces === 'boolean' ? params.insert_spaces : defaults.insert_spaces;
+  let options;
+  try {
+    options = Ide.FormatterOptions.new();
+    options.set_tab_width(tabWidth);
+    options.set_insert_spaces(insertSpaces);
+  } catch (e) {
+    throw new ToolError('unsupported', `Cannot create formatter options: ${e?.message ?? e}`);
+  }
+  const formatted = await new Promise((resolve, reject) => {
+    buf.format_selection_async(options, null, (_source, res) => {
+      try {
+        resolve(buf.format_selection_finish(res));
+      } catch (e) {
+        reject(e);
+      }
+    });
+  }).catch((e) => {
+    if (e instanceof ToolError) throw e;
+    throw new ToolError('command_failed', `Formatter failed for ${rel}: ${e?.message ?? e}`);
+  });
+  const after = bufferSnapshotOf(app, root, buf);
+  return {
+    formatted: formatted !== false,
+    ...after,
+    format_options: { tab_width: tabWidth, insert_spaces: insertSpaces },
+  };
+}
+
+function bufferUndoRedo(app, params, action) {
+  const { root, buf, rel } = resolveOpenBuffer(app, params);
+  const snap = bufferSnapshotOf(app, root, buf);
+  if (snap.loading) throw new ToolError('builder_busy', `Buffer ${rel} is still loading.`);
+  if (snap.failed) throw new ToolError('command_failed', `Buffer ${rel} failed to load.`);
+  if (snap.read_only) throw new ToolError('unsupported', `Buffer is read-only: ${rel}`);
+  checkBufferGuard(snap, params, 'conflict');
+  let can = false;
+  try {
+    can =
+      action === 'undo'
+        ? !!(buf.get_can_undo?.() ?? buf.can_undo?.())
+        : !!(buf.get_can_redo?.() ?? buf.can_redo?.());
+  } catch {
+    can = false;
+  }
+  if (!can) {
+    throw new ToolError('invalid_params', `Buffer has nothing to ${action}.`, {
+      buffer_id: snap.buffer_id,
+      path: rel,
+      [`can_${action}`]: false,
+    });
+  }
+  if (action === 'undo') buf.undo();
+  else buf.redo();
+  const after = bufferSnapshotOf(app, root, buf);
+  return action === 'undo' ? { undone: true, ...after } : { redone: true, ...after };
+}
+
+function bufferUndo(app, params) {
+  return bufferUndoRedo(app, params, 'undo');
+}
+
+function bufferRedo(app, params) {
+  return bufferUndoRedo(app, params, 'redo');
+}
+
+function waitForBufferUnloaded(bm, file, timeoutMs) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const check = () => {
+      let still = null;
+      try {
+        still = requireContextBuffer(bm, file);
+      } catch {
+        still = null;
+      }
+      if (!still) {
+        resolve(true);
+        return GLib.SOURCE_REMOVE;
+      }
+      if (Date.now() - started >= timeoutMs) {
+        resolve(false);
+        return GLib.SOURCE_REMOVE;
+      }
+      return GLib.SOURCE_CONTINUE;
+    };
+    if (check() === GLib.SOURCE_REMOVE) return;
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 10, () => {
+      const again = check();
+      if (again === GLib.SOURCE_CONTINUE) {
+        return GLib.SOURCE_CONTINUE;
+      }
+      return GLib.SOURCE_REMOVE;
+    });
+  });
+}
+
+function forceClosePages(wb, buf, rel) {
+  const pages = getEditorPages(wb, buf);
+  if (pages.length === 0) {
+    throw new ToolError('unsupported', `Buffer is not open in an editor page: ${rel}`);
+  }
+  for (const page of pages) {
+    try {
+      page.force_close();
+    } catch (e) {
+      throw new ToolError('command_failed', `Could not close ${rel}: ${e?.message ?? e}`);
+    }
+  }
+  pages.length = 0;
+}
+
+async function bufferClose(app, params) {
+  let { ctx, root, wb, buf, file, rel } = resolveOpenBuffer(app, params);
+  const snap = bufferSnapshotOf(app, root, buf);
+  if (snap.loading) throw new ToolError('builder_busy', `Buffer ${rel} is still loading.`);
+  if (snap.failed) throw new ToolError('command_failed', `Buffer ${rel} failed to load.`);
+  checkBufferGuard(snap, params, 'conflict');
+  const bufferId = snap.buffer_id;
+  const dirty = snap.dirty;
+  forceClosePages(wb, buf, rel);
+  // Drop JS wrappers so page/buffer disposal can run without double-dispose.
+  buf = null;
+  wb = null;
+  system.gc();
+  const bm = Ide.BufferManager.from_context(ctx);
+  const unloaded = await waitForBufferUnloaded(bm, file, 500);
+  return { closed: true, buffer_id: bufferId, path: rel, discarded: dirty, buffer_unloaded: unloaded };
+}
+
+// ── Project file mutations (R4) ──────────────────────────────────────────────
+
+function pathExistsLstat(abs) {
+  try {
+    Gio.File.new_for_path(abs).query_info(
+      'standard::type',
+      Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+      null
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveMutationPath(root, input, opts = {}) {
+  const res = resolveProjectPath(root, input, opts);
+  if (typeof input === 'string' && input.length > 0) {
+    const raw = input.startsWith('/') ? input : GLib.build_filenamev([root, input]);
+    const lexical = GLib.canonicalize_filename(raw, null);
+    if (lexical !== res.path && GLib.file_test(lexical, GLib.FileTest.IS_SYMLINK)) {
+      throw new ToolError('unsupported', `Symlink paths are not supported for file mutations: ${res.rel || '.'}`);
+    }
+  }
+  return res;
+}
+
+function requireParentDir(abs, rel) {
+  const parent = GLib.path_get_dirname(abs);
+  if (!GLib.file_test(parent, GLib.FileTest.IS_DIR)) {
+    throw new ToolError('not_found', `Parent directory does not exist for: ${rel}`);
+  }
+}
+
+function fileCreate(app, params) {
+  const { root } = requireProject(app);
+  const { path: abs, rel } = resolveMutationPath(root, params?.path, { mustExist: false });
+  if (!rel) throw new ToolError('not_found', 'Path must not be the project root.');
+  if (pathExistsLstat(abs)) throw new ToolError('conflict', `Path already exists: ${rel}`);
+  requireParentDir(abs, rel);
+  const content = params?.content;
+  if (typeof content !== 'string') throw new ToolError('invalid_params', 'content must be a string.');
+  if (content.includes('\0')) throw new ToolError('unsupported', 'Content contains NUL bytes.');
+  const bytes = new TextEncoder().encode(content);
+  if (bytes.length > MAX_FILE_BYTES) {
+    throw new ToolError('unsupported', `Content is ${bytes.length} bytes, above the ${MAX_FILE_BYTES}-byte limit.`);
+  }
+  const f = Gio.File.new_for_path(abs);
+  let stream;
+  try {
+    stream = f.create(Gio.FileCreateFlags.NONE, null);
+  } catch (e) {
+    throw new ToolError('command_failed', `Cannot create ${rel}: ${e?.message ?? e}`);
+  }
+  try {
+    if (bytes.length > 0) stream.write_all(bytes, null);
+    stream.close(null);
+  } catch (e) {
+    try {
+      stream.close(null);
+    } catch {
+      /* ignore */
+    }
+    throw new ToolError('command_failed', `Cannot write ${rel}: ${e?.message ?? e}`);
+  }
+  return { created: true, path: rel, bytes: bytes.length };
+}
+
+async function fileRename(app, params) {
+  const { wb, ctx, root } = requireProject(app);
+  const src = resolveMutationPath(root, params?.path, { mustExist: true });
+  const dst = resolveMutationPath(root, params?.new_path, { mustExist: false });
+  if (!dst.rel) throw new ToolError('not_found', 'Destination must not be the project root.');
+  if (dst.path === src.path) throw new ToolError('invalid_params', 'Source and destination are the same path.');
+  let srcInfo;
+  try {
+    srcInfo = Gio.File.new_for_path(src.path).query_info('standard::type', Gio.FileQueryInfoFlags.NONE, null);
+  } catch {
+    throw new ToolError('not_found', `Source file does not exist: ${src.rel}`);
+  }
+  if (srcInfo.get_file_type() !== Gio.FileType.REGULAR) {
+    throw new ToolError('invalid_params', `Only regular files can be renamed: ${src.rel}`);
+  }
+  if (pathExistsLstat(dst.path)) throw new ToolError('conflict', `Destination already exists: ${dst.rel}`);
+  requireParentDir(dst.path, dst.rel);
+  const bm = Ide.BufferManager.from_context(ctx);
+  const srcFile = Gio.File.new_for_path(src.path);
+  const openBuf = requireContextBuffer(bm, srcFile);
+  if (openBuf) {
+    if (openBuf.get_loading()) throw new ToolError('builder_busy', `Buffer ${src.rel} is still loading.`);
+    if (openBuf.get_failed?.()) throw new ToolError('command_failed', `Buffer ${src.rel} failed to load.`);
+    if (openBuf.get_modified()) {
+      throw new ToolError('conflict', `Open buffer has unsaved changes; save or discard it before renaming: ${src.rel}`);
+    }
+  }
+  let project;
+  try {
+    project = Ide.Project.from_context(ctx);
+  } catch {
+    project = null;
+  }
+  if (!project) throw new ToolError('unsupported', 'Project object is not available.');
+  await new Promise((resolve, reject) => {
+    project.rename_file_async(srcFile, Gio.File.new_for_path(dst.path), null, (_source, res) => {
+      try {
+        project.rename_file_finish(res);
+        resolve();
+      } catch (e) {
+        reject(e);
+      }
+    });
+  }).catch((e) => {
+    if (e instanceof ToolError) throw e;
+    throw new ToolError('command_failed', `Cannot rename ${src.rel}: ${e?.message ?? e}`);
+  });
+  void wb;
+  return { renamed: true, path: src.rel, new_path: dst.rel };
+}
+
+async function fileDelete(app, params) {
+  const { wb, ctx, root } = requireProject(app);
+  const src = resolveMutationPath(root, params?.path, { mustExist: true });
+  let info;
+  try {
+    info = Gio.File.new_for_path(src.path).query_info('standard::type', Gio.FileQueryInfoFlags.NONE, null);
+  } catch {
+    throw new ToolError('not_found', `File does not exist: ${src.rel}`);
+  }
+  if (info.get_file_type() !== Gio.FileType.REGULAR) {
+    throw new ToolError('invalid_params', `Only regular files can be deleted: ${src.rel}`);
+  }
+  const bm = Ide.BufferManager.from_context(ctx);
+  const file = Gio.File.new_for_path(src.path);
+  let openBuf = requireContextBuffer(bm, file);
+  if (openBuf) {
+    if (openBuf.get_loading()) throw new ToolError('builder_busy', `Buffer ${src.rel} is still loading.`);
+    if (openBuf.get_failed?.()) throw new ToolError('command_failed', `Buffer ${src.rel} failed to load.`);
+    if (openBuf.get_modified()) {
+      throw new ToolError('conflict', `Open buffer has unsaved changes; save or discard it before deleting: ${src.rel}`);
+    }
+    forceClosePages(wb, openBuf, src.rel);
+    openBuf = null;
+    system.gc();
+    const unloaded = await waitForBufferUnloaded(bm, file, 500);
+    if (!unloaded) throw new ToolError('command_failed', `Could not close open buffer before deleting: ${src.rel}`);
+  }
+  try {
+    file.delete(null);
+  } catch (e) {
+    throw new ToolError('command_failed', `Cannot delete ${src.rel}: ${e?.message ?? e}`);
+  }
+  return { deleted: true, path: src.rel };
 }
 
 // ── Diagnostics (R5) ──────────────────────────────────────────────────────────
@@ -1322,6 +1963,17 @@ const HANDLERS = {
   WorkbenchFocus: (app, params) => workbenchFocus(app, params),
   BufferList: (app) => bufferList(app),
   BufferRead: (app, params) => bufferRead(app, params),
+  BufferSnapshot: (app, params) => bufferSnapshot(app, params),
+  BufferApplyEdits: (app, params) => bufferApplyEdits(app, params),
+  BufferSave: (app, params) => bufferSave(app, params),
+  BufferReload: (app, params) => bufferReload(app, params),
+  BufferFormat: (app, params) => bufferFormat(app, params),
+  BufferUndo: (app, params) => bufferUndo(app, params),
+  BufferRedo: (app, params) => bufferRedo(app, params),
+  BufferClose: (app, params) => bufferClose(app, params),
+  FileCreate: (app, params) => fileCreate(app, params),
+  FileRename: (app, params) => fileRename(app, params),
+  FileDelete: (app, params) => fileDelete(app, params),
   DiagnosticsGet: (app, params) => diagnosticsGet(app, params),
 };
 

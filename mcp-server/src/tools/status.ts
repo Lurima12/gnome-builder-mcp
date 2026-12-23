@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { BridgeCallError, type BridgeLike } from '../bridge/client.js';
+import type { ApprovalEngine } from '../approval.js';
 import type { Config } from '../config.js';
 import type { Launcher } from '../launcher.js';
 import { navAnnotations, readAnnotations } from './annotations.js';
@@ -39,6 +40,7 @@ export interface StatusDeps {
   sleep?: (ms: number) => Promise<void>;
   startupTimeoutMs?: number;
   pollIntervalMs?: number;
+  approvals?: ApprovalEngine;
 }
 
 function realSleep(ms: number): Promise<void> {
@@ -66,6 +68,7 @@ async function openProject(
 
   try {
     const result = await bridge.call<OpenProjectResult>('OpenProject', { path: abs });
+    if (!result.already_open) deps.approvals?.clear();
     return ok(result);
   } catch (error) {
     if (!(error instanceof BridgeCallError) || error.code !== 'not_connected') throw error;
@@ -110,6 +113,7 @@ async function openProject(
   }
 
   const result = await bridge.call<OpenProjectResult>('OpenProject', { path: abs });
+  if (!result.already_open) deps.approvals?.clear();
   return ok({ ...result, started_builder: true });
 }
 
@@ -130,7 +134,7 @@ export function registerStatusTools(server: McpServer, deps: StatusDeps): void {
       const base = {
         approval_mode: config.confirmMode,
         approval_ttl_seconds: config.approvalTtlSeconds,
-        pending_approvals: 0,
+        pending_approvals: deps.approvals?.pendingCount() ?? 0,
       };
       try {
         const status = await bridge.call<PluginStatus>('Status', {});

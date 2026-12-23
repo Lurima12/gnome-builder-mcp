@@ -42,6 +42,8 @@ Paths are project-relative or absolute inside the active project root; traversal
 | `file_create` / `file_rename` / `file_delete` | Filesystem operations inside the active project root; preview shows exact paths. |
 
 Locations: `line` 1-based, `column` 1-based Unicode code points; ranges are half-open `[start, end)`. At apply time the server re-validates `expected_text` and the buffer change count; drift returns `stale_edit`/`conflict` and applies nothing. UTF-8 text files only in v1; others return `unsupported`. Editing never saves implicitly.
+All R4 tools accept `dry_run?: boolean` (preview only, no pending approval). Buffer tools require an open buffer (`buffer_id` or `path`, not both by convention); `buffer_apply_edits` takes 1–1000 non-overlapping edits and validates `expected_text`; previews include unified diffs (long previews set `diff_truncated:true`). `buffer_save` rejects `changed_on_disk` with `conflict`; `buffer_reload` and dirty `buffer_close` preview buffer→disk diffs; `buffer_close` discards unsaved changes and unloads the buffer; `buffer_format` preview states formatter availability, scope (`buffer`/`selection`) and options, with the formatter run at apply; `buffer_undo`/`buffer_redo` return `invalid_params` when nothing to do.
+File tools handle regular files only, require an existing parent directory, reject an existing target (`conflict`) and reject symlinks; traversal/symlink escapes return `not_in_project`. Clean open buffers are closed or updated; dirty open buffers block rename/delete with `conflict`.
 ## R5 — Diagnostics (read)
 | Tool | Behavior |
 | --- | --- |
@@ -123,6 +125,7 @@ Every tool is classified `read`/`nav` (free) or `mutate` (gated) in one code-own
 - Config file `~/.config/gnome-builder-mcp/config.json` (`confirm_mode`, `approval_ttl_seconds`); env `BUILDER_MCP_CONFIRM` overrides mode.
 
 `approval_apply`, `approval_discard` and `approval_list` are the only unclassified tools: apply consumes an approval, discard only removes a pending entry, list is read.
+Mutating results: `dry_run:true` → `{dry_run:true, tool, preview}`; client-mode execution → `{applied:true, tool, result}`; server-mode proposal → `{approval_required:true, code:"approval_required", approval_id, tool, preview, expires_at, message}`; `approval_apply` → `{applied:true, approval_id, tool, result}`. Unknown/replayed ids → `not_found`; expired → `approval_expired` (or `not_found` once pruned). Opening another project clears pending approvals; `buffer_apply_edits` drift returns `stale_edit`, other drift `conflict`.
 ## Errors & edge cases
 Errors return `{code, message, details?}` in the tool result. Codes: `not_connected`, `builder_busy`, `not_found`, `not_in_project`, `invalid_params`, `invalid_range`, `stale_edit`, `approval_required`, `approval_expired`, `conflict`, `unsupported`, `command_failed`, `timeout`, `internal`.
 

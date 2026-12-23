@@ -2,10 +2,10 @@
 
 ```
 STATE
-milestone:      M1 read-only core (done)   updated: 2026-12-23   by: M1.1 complete
-done:           M0 spike (plugin ping, builder_status, capability audit, C15 baseline); M1 read/nav core: 10 MCP tools + plugin bridge methods for R1/R2/R3/R5, mock-bridge tests, live smoke, benchmark
+milestone:      M2 safe editing (done)   updated: 2026-12-23   by: M2 complete
+done:           M0 spike; M1 read-only core (4c35b74); M2 safe editing: approval engine, R4 mutation tools, previews/diffs, binding/conflict, plugin write methods, tests, live C1–C7 checks, latency benchmark
 in flight:      none
-next:           M2 safe editing (R4, R12): approval engine, mutable buffer ops with previews, two-step apply, conflict binding
+next:           M3 build, run, terminal (R7, R8): job registry/cursors, build start/clean, run start/list, jobs list/read/cancel, terminal list/open/read/resize/input/close; live C12 checks
 blocked by:     none
 ```
 
@@ -17,7 +17,7 @@ Goal: an AI agent (OpenCode first) controls a live GNOME Builder 50.0 Flatpak th
 | --- | --- | --- | --- |
 | M0 Feasibility spike | D1–D5, R1 skeleton | Plugin loads in installed Builder 50 from the user plugin dir; D-Bus ping works; TS MCP `builder_status` answers through OpenCode or MCP Inspector; libide capability audit for R1–R11 recorded; C15 baseline recorded. | **done** 2026-12-23 |
 | M1 Read-only core | R1, R2, R3, R5 | Agent can open a project, inspect workbench, read files/buffers and diagnostics with no confirmations; read-side C6, C14 pass. | **done** 2026-12-23 |
-| M2 Safe editing | R4, R12 | C1–C7 pass: previews, two-step apply, conflicts, undo; client mode works opt-in. | next |
+| M2 Safe editing | R4, R12 | C1–C7 pass: previews, two-step apply, conflicts, undo; client mode works opt-in. | **done** 2026-12-23 |
 | M3 Build, run, terminal | R7, R8 | Jobs read via cursors; C12 holds; mutation checks pass. | todo |
 | M4 Search & code intelligence | R6 | Read tools plus gated action/rename/replace; gaps recorded. | todo |
 | M5 VCS, debugger, settings | R9, R10, R11 | Git state/actions work; debugger/settings coverage per audit; approved gaps listed. | todo |
@@ -61,6 +61,11 @@ Existing: `AGENTS.md`, `INTERFACE.md`, `ARCHITECTURE.md`, `CRITERIA.md`, `PROGRE
 | 2026-12-23 | M1.1 live smoke (`scripts/smoke-reads.mjs PROGRESS.md`) | `tools/list` 10; connected true; project `gnome-builder-mcp`; `project_files` 6 md files at depth 1; `file_open` opens + `workbench_focus` true; `buffer_list` 1; `buffer_read` source `buffer` `"# PROG"`, disk fallback `AGENTS.md` source `disk` `"# AGAN"`; `diagnostics_get` file count 0, all open buffers count 0; escapes return `not_in_project`. |
 | 2026-12-23 | M1.1 live start (`scripts/smoke-open-project.mjs`, Builder closed) | `builder_open_project` returned `opened:true`, `already_open:true`, `started_builder:true` in 2144 ms; subsequent direct `Status` reachable. |
 | 2026-12-23 | M1.1 read benchmark (`scripts/bench-reads.mjs 40 PROGRESS.md`, 35 warm each) | `builder_status` median 2.6 / p95 4.8 / max 6.5 ms; `buffer_read` median 3.4 / p95 5.9 / max 7.6 ms; `diagnostics_get` median 2.7 / p95 4.4 / max 5.7 ms. All within M1 targets. |
+| 2026-12-23 | M2.1 approval/diff/R4 server + plugin bridge methods | `src/{approval,diff,errors}.ts`, `src/tools/{fsbinding,mutate,r4,approval}.ts`, updated `register.ts`/`status.ts`; plugin adds `BufferSnapshot/ApplyEdits/Save/Reload/Format/Undo/Redo/Close/FileCreate/FileRename/FileDelete`; `builder_status.pending_approvals` is live; `builder_open_project` clears pending and was fixed for live GType (`Ide.PrimaryWorkspace.$gtype`). |
+| 2026-12-23 | M2.1 typecheck + unit tests (`npm run typecheck && npm run build && npm test`) | Clean; 28 pass: config 4, approval/diff 2, registry 5, tools 10, mutations 7. Covers C1 all R4 tools zero changes, C2 single-use/replay/expiry/discard/list/pending, C3 preview truthfulness, C4 stale_edit/conflict zero writes + failed multi-edit unchanged, C5 client mode direct/dry_run, C6 traversal/symlink escapes, project switch, preview truncation, registry M2 slice. |
+| 2026-12-23 | M2 live smoke (`scripts/smoke-mutate.mjs <sandbox>`, Builder 50 + plugin) | 24 tools. Server mode: proposal changes nothing; multi-edit diff 2/2 matches apply; editing never saves; replay `not_found`; undo restores original for whole multi-edit, redo restores; drift `stale_edit` zero writes; failed multi-edit `invalid_range` unchanged; save writes disk dirty false; reload preview+apply; save_all 2 dirty buffers; clang-format fallback formatted C (options 8/space); close dirty discarded+unloaded; file_create/rename/delete previews match disk; delete clean open buffer closes+deletes; discard no write; `../` and symlink escapes `not_in_project`; existing create/rename dest `conflict`; file drift `conflict`; pending 0. TTL=1s config expiry `approval_expired`. Client mode direct apply + dry_run preview. Builder log: no JS errors/criticals. |
+| 2026-12-23 | M2 live open-project + M1 read regression | `builder_open_project` from running Builder opened repo (`opened:true, already_open:false`); `scripts/smoke-reads.mjs PROGRESS.md` passed (24 tools, 6 md files, buffer/disk reads, diagnostics, escapes). |
+| 2026-12-23 | M2 C15 write benchmark (`scripts/bench-writes.mjs 40`, 35 warm, 2 runs) | client-mode direct `buffer_apply_edits`: median 11.6/11.5 ms, p95 30.2/15.1 ms, max 30.6/15.3 ms; server-mode pair (`buffer_apply_edits`+`approval_apply`): median 17.0/16.8 ms, p95 22.8/21.2 ms; propose median 6.5/7.1 ms, apply median 10.7/9.9 ms. All under target median ≤200 / p95 ≤500 ms. |
 
 ## Assumptions (confirm by / milestone)
 | Assumption | Confirm by |
@@ -73,24 +78,26 @@ Existing: `AGENTS.md`, `INTERFACE.md`, `ARCHITECTURE.md`, `CRITERIA.md`, `PROGRE
 | A6 Personal use only; a license for future sharing is chosen later. | M6 |
 
 ## Open questions / known issues
-- No blocking questions for M2. D3/D4 runtime wiring still to confirm in M3/M5.
+- No blocking questions for M3. D3/D4 runtime wiring still to confirm in M3/M5.
 - Builder docs mention Python plugins, but the Flatpak ships only the GJS loader; C loader support is unverified.
 - Plugin ABI is pinned to Builder 50; Builder upgrades break it until rebuilt.
 - Session bus is same-user accessible; the approval gate is not a defense against hostile local processes.
 - Builder 50 `ide_buffer_manager_find_buffer` is unsafe from GJS (transfer-full annotation on borrowed pointer); plugin uses `foreach` lookup — do not reintroduce.
 - In this project `IdeBuildManager.list_targets_async` returned null, so `project_info` reports build system `fallback`; check in M3.
 - `diagnostics_get` columns are null when the provider reports none (codespell); `wait_ms` may wait the full timeout even when `fresh` is already true (observed 1191 ms for 1200 ms).
+- `buffer_close`/open-buffer `file_delete` close pages with `force_close`, release JS page/buffer wrappers, call `system.gc()` and wait for buffer unload; manually destroying the `IdeObjectBox` while a page wrapper lived caused double-dispose criticals — do not reintroduce.
+- `buffer_format` live check covered whole-buffer formatting (selection uses the same `format_selection_async` path; not separately exercised).
 
 ## Build / run / review
 Plugin dev: repo `plugin/` symlinked to `~/.var/app/org.gnome.Builder/data/gnome-builder/plugins/builder-mcp`; restart Builder to reload. Start: `flatpak run org.gnome.Builder` (optionally `--project <dir>`).
-Server: `cd mcp-server && npm install && npm run build`; run `node dist/index.js` (stdio). Checks: `npm run typecheck`, `npm test`, live `node scripts/smoke-reads.mjs PROGRESS.md`, start test `node scripts/smoke-open-project.mjs` (Builder closed), latency `node scripts/bench-reads.mjs 40 PROGRESS.md`. Registered in OpenCode config `~/.config/opencode/opencode.json` as `gnome-builder-mcp` (takes effect after OpenCode restart; backup saved beside it).
+Server: `cd mcp-server && npm install && npm run build`; run `node dist/index.js` (stdio). Checks: `npm run typecheck`, `npm test`, live `node scripts/smoke-reads.mjs PROGRESS.md`, live M2 `node scripts/smoke-mutate.mjs <project-root>` (project open in Builder; scratch files cleaned), start test `node scripts/smoke-open-project.mjs` (Builder closed), latency `node scripts/bench-reads.mjs 40 PROGRESS.md`, write latency `node scripts/bench-writes.mjs 40`. Registered in OpenCode config `~/.config/opencode/opencode.json` as `gnome-builder-mcp` (takes effect after OpenCode restart; backup saved beside it).
 Inspector smoke: `npx -y @modelcontextprotocol/inspector --cli node dist/index.js --method tools/call --tool-name builder_status` (run from `mcp-server/`).
 
 ## Measurements (C15)
 Measured 2026-12-23 (M0.3), `builder_status` via stdio MCP client → D-Bus → plugin, 40 calls (35 warm): median 4.6–5.6 ms, p95 7.2–8.5 ms.
 Targets set before M1: MCP read calls median ≤ 100 ms / p95 ≤ 250 ms; `builder_status` median ≤ 50 ms / p95 ≤ 150 ms; `buffer_apply_edits` median ≤ 200 ms / p95 ≤ 500 ms; `diagnostics_get` median ≤ 150 ms / p95 ≤ 400 ms.
 M1.1 measured 2026-12-23 via stdio MCP client → D-Bus → plugin, 40 calls (35 warm) (`scripts/bench-reads.mjs`): `builder_status` median 2.6 ms / p95 4.8 ms; `buffer_read` median 3.4 ms / p95 5.9 ms; `diagnostics_get` median 2.7 ms / p95 4.4 ms. All meet the targets above.
-Not yet baselined (tool does not exist): `buffer_apply_edits` — measured in M2 against the target below; all re-checked at M6.
+M2.2 measured 2026-12-23 (`scripts/bench-writes.mjs 40`, 35 warm, 2 runs): client-mode direct `buffer_apply_edits` median 11.6/11.5 ms, p95 30.2/15.1 ms; server-mode proposal+`approval_apply` pair median 17.0/16.8 ms, p95 22.8/21.2 ms. Meets `buffer_apply_edits` median ≤200 ms / p95 ≤500 ms; all re-checked at M6.
 
 ## Credits
 GNOME Builder / libide (GNOME; GPL-3.0-or-later with LGPL/MIT components). No external assets yet.
