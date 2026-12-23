@@ -1,0 +1,139 @@
+# INTERFACE.md — MCP tool contract
+
+What the AI client and user experience. Behavioral requirements carry `R` IDs; measurable safety checks live in `CRITERIA.md`.
+## Principles
+1. The live Builder workbench is the source of truth; tools act on it, not on a shadow copy.
+2. Reads and navigation are free; anything that can change data, processes, VCS or settings is gated (R12).
+3. Tools map to actions a Builder user recognizes; raw libide internals leak only in error details.
+4. Tool names are `snake_case`; descriptions are concise English and marked read-only or mutating via MCP annotations where supported (verify SDK in M0).
+
+Kinds: **read** = query, **nav** = reversible UI navigation, **mutate** = gated by R12.
+## R1 — Connection & lifecycle
+| Tool | Kind | Behavior |
+| --- | --- | --- |
+| `builder_status` | read | Connection, Builder/plugin/protocol versions, active project, approval mode, job count. |
+| `builder_open_project` | nav | Open a project path in the running Builder (start Builder via Flatpak if absent); returns project info. |
+
+When Builder is closed, the plugin is absent/incompatible, or D-Bus is unreachable, tools return an actionable `not_connected` error. The next call retries the connection.
+## R2 — Project & workbench navigation
+| Tool | Kind | Behavior |
+| --- | --- | --- |
+| `project_info` | read | Name, root, build system, build configs/targets summary. |
+| `project_files` | read | List a directory or tree under root; optional glob/depth; hides VCS/build noise where Builder does. |
+| `workbench_state` | read | Workspace, open pages (id, kind, title), active page, visible panels. |
+| `file_open` | nav | Open a project-relative path in the editor; returns `buffer_id`. |
+| `workbench_focus` | nav | Focus a page or panel id from `workbench_state`. |
+
+Paths are project-relative or absolute inside the active project root; traversal outside root is rejected with `not_in_project`.
+## R3 — Buffers & reading
+| Tool | Kind | Behavior |
+| --- | --- | --- |
+| `buffer_list` | read | Open buffers: id, path, language, dirty, changed-on-disk, loading/read-only flags. |
+| `buffer_read` | read | Read a live buffer by `buffer_id` or `path` (opens nothing); optional range. Returns text, size, language, dirty, cursor/selection, change count. If not open, reads disk and says so. |
+## R4 — Editing, saving & files (all mutate)
+| Tool | Behavior |
+| --- | --- |
+| `buffer_apply_edits` | Apply a list of `{start:{line,column}, end:{line,column}, expected_text?, new_text}` to one buffer atomically, as one undo step. |
+| `buffer_save` / `buffer_save_all` | Save one buffer / all dirty project buffers. |
+| `buffer_reload` | Discard buffer changes and reload from disk; preview names what is discarded. |
+| `buffer_format` | Format buffer or selection via Builder's formatter. |
+| `buffer_undo` / `buffer_redo` | Undo/redo in the live buffer. |
+| `buffer_close` | Close a buffer; if dirty, preview lists the discarded changes. |
+| `file_create` / `file_rename` / `file_delete` | Filesystem operations inside the active project root; preview shows exact paths. |
+
+Locations: `line` 1-based, `column` 1-based Unicode code points; ranges are half-open `[start, end)`. At apply time the server re-validates `expected_text` and the buffer change count; drift returns `stale_edit`/`conflict` and applies nothing. UTF-8 text files only in v1; others return `unsupported`. Editing never saves implicitly.
+## R5 — Diagnostics (read)
+| Tool | Behavior |
+| --- | --- |
+| `diagnostics_get` | Errors/warnings/notes for a buffer/path or whole project: message, severity, file, range, source. Optional `wait_ms` waits for a fresh run. |
+## R6 — Search, symbols & code intelligence
+| Tool | Kind | Behavior |
+| --- | --- | --- |
+| `files_find` | read | Fuzzy file lookup under the project. |
+| `project_search` | read | Literal/regex search with glob filters; matches grouped by file, with limits and a truncation flag. |
+| `symbols_get` | read | Symbols for a file or the project (outline/workspace). |
+| `lsp_hover` | read | Hover/type info at a location. |
+| `lsp_definition` | read | Definition locations for the symbol at a location. |
+| `lsp_code_actions` | read | Available code actions at a range. |
+| `lsp_apply_action` | mutate | Apply one previously listed code action. |
+| `lsp_rename` | mutate | Rename a symbol at a location; preview is the multi-file diff. |
+| `project_replace` | mutate | Preview and apply search/replace across project files. |
+
+Capabilities depend on language support present in Builder; unsupported requests return `unsupported`, never a guessed result.
+## R7 — Build, run & jobs
+| Tool | Kind | Behavior |
+| --- | --- | --- |
+| `build_targets_list` | read | Build configs/targets Builder discovered, with default markers. |
+| `build_start` | mutate | Build (or rebuild) a target; returns `job_id` immediately. |
+| `build_clean` | mutate | Clean build artifacts for a target; returns `job_id`. |
+| `run_commands_list` | read | Discovered run commands with ids/names. |
+| `run_start` | mutate | Run a command by id (or default); returns `job_id`. |
+| `jobs_list` | read | Active/recent jobs: kind, state, exit status, cursor range. |
+| `job_read` | read | Incremental output from `cursor` plus state; `max_bytes` caps each chunk and returns `next_cursor`. |
+| `job_cancel` | mutate | Cancel a build/run job. |
+
+Long operations never block an MCP request; state is polled with cursors.
+## R8 — Terminal
+| Tool | Kind | Behavior |
+| --- | --- | --- |
+| `terminal_list` | read | Open Builder terminals: id, cwd, title, running state. |
+| `terminal_open` | nav | Open a terminal panel (optional cwd); returns its id. |
+| `terminal_read` | read | Incremental output from a cursor plus running state. |
+| `terminal_resize` | nav | Resize the PTY view. |
+| `terminal_input` | mutate | Send text/keys; preview shows exact text and cwd. |
+| `terminal_close` | mutate | Close a terminal, ending its process. |
+## R9 — Version control
+| Tool | Kind | Behavior |
+| --- | --- | --- |
+| `git_status` | read | Branch, upstream, staged/unstaged/untracked files. |
+| `git_diff` | read | Working-tree diff; optional path and staged. |
+| `git_log` | read | Recent commits, bounded by `limit`. |
+| `git_branches` | read | Local/remote branches and the current one. |
+| `git_stage` / `git_unstage` | mutate | Stage/unstage paths. |
+| `git_commit` | mutate | Commit staged changes; preview shows message and staged summary. |
+| `git_branch_create` / `git_switch_branch` | mutate | Create/switch branch. |
+| `git_push` | mutate | Push current branch to its upstream/remote. |
+
+Backed by Builder's VCS API where sufficient, otherwise `git` in the project root (verified in M0); results always reflect the real repository.
+## R10 — Debugger
+| Tool | Kind | Behavior |
+| --- | --- | --- |
+| `debug_state` | read | Active session, debugger name, state, supported actions. |
+| `debug_breakpoints_list` | read | Breakpoints with file, line, condition. |
+| `debug_breakpoint_set` / `debug_breakpoint_remove` | mutate | Add/remove a breakpoint. |
+| `debug_start` | mutate | Start debugging the default run target. |
+| `debug_control` | mutate | `continue | pause | step_over | step_into | step_out | stop`. |
+| `debug_stack` | read | Threads/frames, plus locals/backtrace where supported. |
+
+Exact coverage is fixed by the M0 libide audit and recorded here; anything libide cannot expose is listed as a gap, not simulated.
+## R11 — Settings & notifications
+| Tool | Kind | Behavior |
+| --- | --- | --- |
+| `settings_get` | read | Read whitelisted Builder preferences (schema, key, value, description). |
+| `settings_set` | mutate | Change a whitelisted preference; preview shows old → new. |
+| `notification_show` | nav | Show a short Builder notification to the user. |
+## R12 — Approval & policy
+Every tool is classified `read`/`nav` (free) or `mutate` (gated) in one code-owned registry.
+
+- **Server mode (`confirm_mode=server`, default):** a mutating call without `dry_run` executes nothing; it returns `approval_required` with `{approval_id, tool, preview, expires_at}`. Only `approval_apply {approval_id}` executes it; `approval_discard` drops it.
+- **Client mode (`confirm_mode=client`):** mutating tools execute on the first call; safety relies on the MCP client's tool-approval prompt. `dry_run:true` still returns a preview.
+- `approval_list` (read) shows pending approvals. Approvals are single-use, expire (default 120 s, configurable) and bind to tool + canonical params + resource state.
+- If state changed since proposal (buffer change count/hash, file stat, active project), apply returns `conflict` and executes nothing.
+- Previews are truthful: unified diff for edits, exact paths for file ops, exact command + cwd for build/run/git/terminal actions, old → new for settings. Only long diffs may be truncated, with an explicit flag.
+- Config file `~/.config/gnome-builder-mcp/config.json` (`confirm_mode`, `approval_ttl_seconds`); env `BUILDER_MCP_CONFIRM` overrides mode.
+
+`approval_apply`, `approval_discard` and `approval_list` are the only unclassified tools: apply consumes an approval, discard only removes a pending entry, list is read.
+## Errors & edge cases
+Errors return `{code, message, details?}` in the tool result. Codes: `not_connected`, `builder_busy`, `not_found`, `not_in_project`, `invalid_range`, `stale_edit`, `approval_required`, `approval_expired`, `conflict`, `unsupported`, `command_failed`, `timeout`, `internal`.
+
+| Situation | Expected behavior |
+| --- | --- |
+| Builder closed / plugin missing | `builder_status` explains what is missing; mutations never queue silently. |
+| No project / greeter open | Project tools return `not_found`; `builder_open_project` is offered. |
+| Binary or large file | `unsupported` with reason; reading never hangs the server. |
+| Buffer dirty and changed on disk | Reads report both flags; reload preview warns; never auto-overwrite. |
+| Plugin ABI/version mismatch | `builder_status` reports mismatch with install hint. |
+| Build not configured | `build_start` explains the missing config; no process is spawned. |
+| Long output | Cursors + truncation flag; data is never silently dropped. |
+
+Readability for the model: every tool description states read-only vs mutating, units (1-based lines/columns), and whether the call is asynchronous (`job_id`). Nothing relies on screenshots or visual coordinates.

@@ -1,0 +1,9 @@
+# CHANGELOG.md
+
+All notable changes to this project are recorded here. Format follows Keep a Changelog; code releases use SemVer, docs use dated labels.
+
+## [Unreleased]
+### Added
+- 2026-12-23 — Kickoff spec pack (`AGENTS.md`, `INTERFACE.md`, `ARCHITECTURE.md`, `CRITERIA.md`, `PROGRESS.md`, `CHANGELOG.md`) for the GNOME Builder MCP bridge.
+  - Decisions K1–K8: full IDE scope, Builder plugin + TypeScript stdio MCP server, installed Flatpak 50 target, configurable confirmation modes, personal-first.
+  - Requirement IDs R1–R12 and checks C1–C15 defined; milestones M0–M6 proposed.
