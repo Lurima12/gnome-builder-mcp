@@ -25,7 +25,7 @@ A stage is finished only when its checks pass and the evidence is in `PROGRESS.m
 - **C12 No main-loop stall:** long actions (build, run, terminal, search) are asynchronous; Builder accepts input during them; MCP calls return without waiting for jobs.
 - **C13 Lifecycle:** MCP server restart reconnects to the running Builder; Builder exit or project close mid-job yields an explicit terminal job state, never a hang.
 - **C14 Tests:** TypeScript strict typecheck plus unit tests for the approval engine, conflict binding, error mapping and cursor logic pass with a mock bridge; live integration checks are scripted where possible, otherwise a checklist recorded in M0/M1.
-- **C15 Performance baseline:** M0 records median/p95 latency for `builder_status`, `buffer_read` (small file), `buffer_apply_edits` and `diagnostics_get`; targets are written into `PROGRESS.md` before M1 and checked at M6.
+- **C15 Performance baseline:** M0 records median/p95 latency for `builder_status` and writes latency targets into `PROGRESS.md` before M1. `buffer_read`, `buffer_apply_edits` and `diagnostics_get` cannot be timed before they exist; each is baselined in the milestone that first ships it, against the target written in M0, and re-checked at M6.
 
 ## Checks by milestone
 | Milestone | Must pass |

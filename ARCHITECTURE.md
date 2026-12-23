@@ -13,7 +13,23 @@
 | Session bus | D-Bus name `org.gnome.Builder` is activatable on the session bus. |
 | User plugins (verified M0.1) | Builder 50 source adds `$XDG_DATA_HOME/gnome-builder/plugins` (= `~/.var/app/org.gnome.Builder/data/gnome-builder/plugins` on host) to the Peas search path; a GJS plugin there loaded successfully and owned `org.gnome.Builder.Mcp` from inside the sandbox. |
 
-Unverified until later in M0: GJS introspection coverage of all target APIs; Node D-Bus library compatibility; libide coverage for terminal/debugger/settings. Resolved in M0.1: plugin install path = user plugin dir (no Flatpak extension needed) and sandbox ownership of `org.gnome.Builder.Mcp` works.
+Resolved in M0: plugin install path = user plugin dir (no Flatpak extension needed); sandbox ownership of `org.gnome.Builder.Mcp`; Node 26 runs MCP SDK 1.32.3 + `dbus-next` 0.10.2 (D2); MCP client strips `DBUS_SESSION_BUS_ADDRESS`, so the server falls back to `$XDG_RUNTIME_DIR/bus` with a 2 s connect timeout. GJS API reachability above the ping is expected from the public headers/GIR but still confirmed per tool in its milestone.
+
+## Capability audit (M0.3, from Builder 50.0 source + installed public headers)
+| Req | Public libide surface found | Status / risk |
+| --- | --- | --- |
+| R2 | `ide_workbench_get_project_info`, `ide_workbench_get_current_workspace`, `ide_workspace_foreach_page`, `ide_workbench_open_async`, `ide_context_ref_workdir`; `IdeProjectInfo` fields | covered; `project_files` via Gio inside root |
+| R3 | `ide_buffer_manager_foreach/find_buffer`, `ide_buffer_dup_content`, `ide_buffer_get_change_count`, `changed_on_volume`, `get_read_only`, `get_language_id` | covered |
+| R4 | `IdeTextEdit` + `ide_buffer_manager_apply_edits_async` (auto-saves → **not used**), GtkTextBuffer edits on `IdeBuffer` with `ide_buffer_get_iter_at_location`, `ide_buffer_save_file_async`, `save_all_async`, `ide_buffer_format_selection_async`, `IdeEditorPage.discard_changes`; file ops via Gio; `ide_project_rename_file_async` | covered; per-buffer reload API to confirm in M2 |
+| R5 | `ide_diagnostics_manager_get_diagnostics_for_file/get_busy/rediagnose` + change signals | covered |
+| R6 | `ide_search_engine_search_async` returns opaque `IdeSearchResult`s; `ide_buffer_get_symbol_resolvers` + `IdeSymbolResolver` lookup; `ide_buffer_code_action_query_async` + `IdeCodeAction.execute_async`; `ide_buffer_get_rename_provider`; `ide_lsp_client_call_async` but clients are owned by private language plugins | partial; project-wide search/symbols likely plugin-side scan; confirm M4 |
+| R7 | `ide_build_manager_{list_targets,build,rebuild,clean,cancel}_async`, `ide_run_manager_{list_commands,run,cancel}_async`, `IdeRunCommand` argv/cwd; `IdeBuildLog` exists | actions covered; incremental output capture design confirmed M3 |
+| R8 | `IdeTerminalPage` (`get_terminal` → `IdeTerminal` extends VteTerminal, `get_pty`, `has_exited`, `feed`); VTE exports `feed_child`, `get_text_format`, `get_text_range_format`; workspace actions `terminal-in-pipeline`, `terminal-in-runtime` | covered for read/input; `terminal_open/resize` wiring confirmed M3 |
+| R9 | `IdeVcs` list_status/branches/tags/push/switch; no stage/commit/diff/log | partial; those use `git` in project root (as spec allows) |
+| R10 | `ide_debug_manager_get_debugger/get_active/get_breakpoints_for_file`; `IdeDebugger` breakpoints insert/remove/list, frames/locals/registers async, `move_async` (start/continue/step-in/over/finish), `interrupt_async`; start via debugger run tool + `ide_run_manager_run_async` | mostly covered; session start wiring confirmed M5 |
+| R11 | `IdeNotification(s)` add/attach; preferences via allowlisted `Gio.Settings` schemas | covered |
+
+GJS type availability for individual classes is confirmed when each tool is written; a missing introspection entry is reported before any C-plugin fallback (D1).
 
 ## Scope
 In: live control of the installed Flatpak Builder 50 by one local AI client over stdio MCP; tool groups R1–R12; local install scripts.
@@ -74,11 +90,11 @@ scripts/     install, uninstall, smoke
 ```
 License for personal use is not chosen yet; review before sharing (Builder is GPL-3.0-or-later with mixed LGPL/MIT components).
 
-## Open decisions (decide in M0, record in PROGRESS)
-| ID | Decision | Trade-off | Default |
+## Open decisions (recorded in PROGRESS)
+| ID | Decision | Trade-off | Status |
 | --- | --- | --- | --- |
-| D1 | Plugin runtime | GJS: loader ships, `Ide-50` typelib available, no compile; proven for ping in M0.1. C: full headers/API if introspection gaps appear, SDK lacks builder dev files (vendor headers/pkgconfig). | GJS; switch to C only if the capability audit finds blocking introspection gaps. |
-| D2 | Node D-Bus client | `dbus-next` vs spawning `gdbus` per call; check Node 26 compatibility and signal support. | `dbus-next`; fallback `gdbus`. |
-| D3 | Terminal backend | libide terminal/VTE access vs plugin-owned PTY shown in Builder if the API is insufficient. | Prefer libide terminal; fallback needs approval. |
-| D4 | Debugger depth | Public `IdeDebugManager`/debugger surface vs gaps. | Expose what libide supports; gdb/MI fallback needs approval. |
+| D1 | Plugin runtime | GJS: loader ships, `Ide-50` typelib available, no compile; proven for ping in M0.1. C: full headers/API if introspection gaps appear, SDK lacks builder dev files (vendor headers/pkgconfig). | decided: GJS; switch to C only if a blocking introspection gap is found and approved. |
+| D2 | Node D-Bus client | `dbus-next` vs spawning `gdbus` per call. | resolved M0.2: `dbus-next` 0.10.2 works on Node 26; `gdbus` not needed. |
+| D3 | Terminal backend | libide terminal/VTE access vs plugin-owned PTY if API insufficient. | resolved (source audit): libide terminal (`IdeTerminal`/VteTerminal + VtePty) is sufficient in principle; runtime confirmed M3. |
+| D4 | Debugger depth | Public `IdeDebugManager`/`IdeDebugger` surface vs gaps. | decided: expose libide debugger APIs; session-start wiring confirmed M5, gdb/MI fallback needs approval. |
 | D5 | ~~Install recipe~~ | Resolved M0.1: user plugin dir + GJS loader works; remove/re-add symlink or restart Builder to reload. | done |
