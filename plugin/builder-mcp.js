@@ -2804,6 +2804,14 @@ async function resolveRunCommand(ctx, commandId) {
 
 function prepareRunLauncher(ctx, cmd) {
   const runContext = new Ide.RunContext();
+  // Builder runs inside a Flatpak sandbox; push_host wraps run commands with
+  // flatpak-spawn --host so host tools (cargo, etc.) resolve like Builder's
+  // own run manager does for the host runtime.
+  try {
+    runContext.push_host?.();
+  } catch (e) {
+    log(`run context push_host failed: ${e?.message ?? e}`);
+  }
   try {
     cmd.prepare_to_run(runContext, ctx);
   } catch (e) {

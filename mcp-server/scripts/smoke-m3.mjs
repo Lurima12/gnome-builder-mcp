@@ -130,7 +130,7 @@ try {
   expect(status.connected === true, 'Builder not connected');
   expect(realpathSync(status.project.root) === root, `project root mismatch: ${status.project.root}`);
   const listed = await main.client.listTools();
-  expect(listed.tools.length === 38, `expected 38 tools, got ${listed.tools.length}`);
+  expect(listed.tools.length === 67, `expected 67 tools, got ${listed.tools.length}`);
   summary.checks.status = { connected: true, mode: status.approval_mode, tools: listed.tools.length };
 
   // Build start (rebuild) preview + C12 responsiveness + output cursors.

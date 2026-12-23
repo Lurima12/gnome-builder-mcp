@@ -59,7 +59,7 @@ try {
   const status = expectOk(await call('builder_status'), 'status');
   expect(status.connected === true && realpathSync(status.project.root) === root, 'project mismatch');
   const listed = await client.listTools();
-  expect(listed.tools.length === 47, `expected 47 tools, got ${listed.tools.length}`);
+  expect(listed.tools.length === 67, `expected 67 tools, got ${listed.tools.length}`);
   summary.checks.status = { connected: true, mode: status.approval_mode, tools: listed.tools.length };
 
   // Open main.c for symbol/code-intel reads.

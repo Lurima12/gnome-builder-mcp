@@ -117,7 +117,7 @@ try {
 
   const listed = await main.client.listTools();
   const names = listed.tools.map((t) => t.name).sort();
-  expect(names.length === 24, `expected 24 tools, got ${names.length}`);
+  expect(names.length === 67, `expected 67 tools, got ${names.length}`);
   summary.checks.tools = names.length;
 
   // Open edit file.

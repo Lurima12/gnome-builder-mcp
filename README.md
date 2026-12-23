@@ -104,7 +104,7 @@ node scripts/bench-reads.mjs 40 PROGRESS.md
 node scripts/bench-writes.mjs 40
 ```
 
-`mcp-server/scripts/smoke-open-project.mjs` tests starting Builder when closed. `mcp-server/scripts/demo-workflow.mjs` runs the end-to-end workflow (open → inspect → edit/save → build → run/test → terminal → git commit) through the MCP stdio client.
+`mcp-server/scripts/smoke-open-project.mjs` tests starting Builder when closed. `mcp-server/scripts/demo-workflow.mjs` runs the end-to-end workflow (open → inspect → edit/save → build → run/test → terminal → git commit) through the MCP stdio client. `mcp-server/scripts/demo-timer-app.mjs` is the CR-1 Timer validation trigger: it uses MCP to create/type-code/build/run the GTK 4 + Libadwaita + Rust Timer app in `../timer-app` and leaves it running (stop with `job_cancel`).
 
 Development loop: edit `plugin/builder-mcp.js`, reinstall/copy the plugin (`./scripts/install.sh`) or keep a symlink to `plugin/` in Builder's user plugin dir, then restart Builder. Edit server TypeScript and run `npm run build`.
 

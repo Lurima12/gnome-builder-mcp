@@ -86,7 +86,7 @@ export class BridgeClient {
   private connecting: Promise<dbus.ClientInterface> | null = null;
 
   async call<T>(method: string, params: Record<string, unknown> = {}, options: BridgeCallOptions = {}): Promise<T> {
-    const timeoutMs = options.timeoutMs ?? 5000;
+    const timeoutMs = options.timeoutMs ?? 15000;
     const iface = await this.getInterface();
 
     let timer: ReturnType<typeof setTimeout> | undefined;
