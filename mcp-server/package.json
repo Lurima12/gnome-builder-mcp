@@ -1,9 +1,12 @@
 {
   "name": "gnome-builder-mcp",
   "version": "0.1.0",
-  "private": true,
   "description": "MCP server bridging AI clients to a live GNOME Builder through an in-app plugin",
   "type": "module",
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "bin": {
     "gnome-builder-mcp": "dist/index.js"
   },

@@ -47,7 +47,7 @@ Out: public distribution/upstreaming, other editors, remote/HTTP transport, non-
 | Builder plugin | `plugin/` (GJS `Ide.ApplicationAddin`, installed in Builder's user plugin dir `$XDG_DATA_HOME/gnome-builder/plugins/builder-mcp/`) | Loads inside Builder; owns session D-Bus object `org.gnome.Builder.Mcp` at `/org/gnome/Builder/Mcp`; executes libide calls on the GTK main thread; keeps the job registry and output ring buffers for build, run and terminal. |
 | Host MCP server | `mcp-server/` (TypeScript, Node) | Speaks MCP over stdio to OpenCode; validates params; classifies tools; runs the approval/policy engine; calls the bridge over session D-Bus; maps errors; logs to stderr. |
 | Shared protocol | `mcp-server/src/registry.ts` | Tool classification (`read`/`nav`/`mutate`) for every R1–R11 tool; plugin bridge method names and error codes match `INTERFACE.md` and this doc. |
-| Scripts | `scripts/` | `install.sh` / `uninstall.sh` (idempotent plugin install/remove in Builder's user plugin dir); smoke/bench scripts live in `mcp-server/scripts/`. |
+| Scripts | `scripts/` | `install.sh` / `uninstall.sh` (idempotent plugin install/remove), `package-release.sh` (builds universal offline bundle + npm tgz + checksums), `bundle-install.sh` / `bundle-uninstall.sh` (bundle payload); smoke/bench scripts live in `mcp-server/scripts/`. |
 
 No binary assets or credentials.
 

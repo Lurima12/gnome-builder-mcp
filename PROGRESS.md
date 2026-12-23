@@ -2,10 +2,10 @@
 
 ```
 STATE
-milestone:      CR-1 Timer app validation (done)   updated: 2026-12-23   by: CR-1 verified
-done:           M0–M6 complete (v0.1.0 4c65fd8); CR-1 Timer app created/build/run/controlled via MCP (timer-app: GTK4 + Libadwaita + Rust); run host wrapper + 15 s timeout fix; 44 tests pass, smoke-m3 regression pass
-in flight:      none (CR-1 committed with this change)
-next:           idle — personal bridge v0.1.0 delivered; timer app trigger: cd mcp-server && node scripts/demo-timer-app.mjs
+milestone:      v0.1.0 packaged, public, released (done)   updated: 2026-12-23   by: release verified
+done:           M0–M6 + CR-1 complete (timer-app via MCP); v0.1.0 packaged (universal bundle + npm tgz + checksums), repo public, GitHub release v0.1.0; install via git clone or release bundle documented
+in flight:      none (packaging/release committed with this change)
+next:           idle — release: https://github.com/Lurima12/gnome-builder-mcp/releases/tag/v0.1.0
 blocked by:     none
 ```
 
@@ -78,6 +78,7 @@ Existing: `AGENTS.md`, `INTERFACE.md`, `ARCHITECTURE.md`, `CRITERIA.md`, `PROGRE
 | 2026-12-23 | M6.1 release/lifecycle checks (`scripts/smoke-lifecycle.mjs`, unit suite) | Version 0.1.0: typecheck/build clean; 44 tests pass; `install.sh`/`uninstall.sh` idempotent in clean env (`env -i HOME PATH`), copied plugin matches repo, Builder loads plugin 0.1.0 protocol 1 (C9), wrong ABI 51 rejected, plugin missing/closed → `not_connected`, same MCP server recovered after install/restart and after `builder_open_project` started Builder (C11); C8 grep: no network listeners/stdout writes in src, stderr logger, session D-Bus only; `builder_open_project` timeout raised to 15 s for large projects. |
 | 2026-12-23 | M6.2 workflow demo + C15 (`scripts/demo-workflow.mjs ../m6-demo`) | Open/inspect m6-demo (plugin 0.1.0, 3 files), edit `demo v1`→`demo v2` dirty true, save dirty false on disk, build target app succeeded, run app `demo v2` exit 0, run check `check ok` exit 0, terminal echoed `TERMINAL_DEMO_OK` and closed, git stage main.c + commit `update demo to v2`, pending 0; benchmarks: status median 3.1/p95 5.1 ms, buffer_read 3.8/7.4, diagnostics 2.5/4.8, buffer_apply client 10.0/14.0, server pair 18.2/24.5 — all under targets. |
 | 2026-12-23 | CR-1 Timer app via MCP (`scripts/demo-timer-app.mjs`, `../timer-app`) | Fresh trigger passed: MCP terminal `mkdir -p src .cargo`, MCP `file_create` (`Cargo.toml`, `README.md`, `src/main.rs`), MCP `builder_open_project` started Builder (Cargo build system auto-detected after restart), MCP `buffer_apply_edits` typed `TIMER_PLACEHOLDER`→`Timer` + `buffer_save`, MCP created `.cargo/config.toml` (offline, shared builddir), Cargo build job succeeded, `cargo:run` job running with output `Timer app started: Timer` and host `debug/timer` process alive (GTK4+Libadwaita+Rust window), pending 0; MCP `job_read`/`job_cancel` stopped it (`cancelled`, signal 9). Fixed run launcher with `runContext.push_host()` so host tools (cargo) work via `flatpak-spawn --host`; raised bridge default timeout to 15 s; reran `smoke-m3.mjs` (67 tools) pass. Host `cargo test --offline` for timer: 2 tests pass. |
+| 2026-12-23 | Release packaging (`scripts/package-release.sh`) + GitHub release `v0.1.0` | Built `gnome-builder-mcp-0.1.0-universal.tar.gz` (4.1 MB: plugin + prebuilt server + production node_modules + install/uninstall scripts), `gnome-builder-mcp-0.1.0.tgz` (npm, 60 KB), `SHA256SUMS.txt`. Tested universal bundle in clean temp HOME: install idempotent, launcher runs MCP `tools/list` (67 tools), uninstall removes plugin/server/launcher; npm tgz offline install works. Repo made public; README documents release-bundle and git-clone install; assets uploaded to release page. |
 
 ## Assumptions (confirm by / milestone)
 | Assumption | Confirm by |
@@ -94,17 +95,15 @@ Existing: `AGENTS.md`, `INTERFACE.md`, `ARCHITECTURE.md`, `CRITERIA.md`, `PROGRE
 - M4 gaps (live-verified): C has no code action provider; C rename provider exists but `clang-rename` is absent from the Builder Flatpak, so `lsp_rename` returns `unsupported`; `lsp_hover`/`lsp_definition` expose symbol-resolver data, not raw LSP payloads; `symbols_get` project scope scans open buffers (no public project-wide symbol index in libide).
 - M5 gaps (live-verified): `debug_breakpoint_set`/`remove` work only during an active debug session because Builder 50's `_ide_debug_manager_add_breakpoint/remove_breakpoint` are private (not in typelib); breakpoints are session-local; gdb debugger `get_display_name` is null so `debugger` reports the class name (`GbpGdbDebugger`); R9 git tools require the project root inside a git worktree (subdirectory prefix supported).
 - `terminal_resize` is best-effort (Builder layout can re-assert allocation; `terminal_input` waits 400 ms after resize); `terminal_open` starts `$SHELL -l` and user `.bashrc` prints `sh: npm: command not found` in the Flatpak login environment (harmless, host nvm not loaded).
-- Builder docs mention Python plugins, but the Flatpak ships only the GJS loader; C loader support is unverified.
-- Plugin ABI is pinned to Builder 50; Builder upgrades break it until rebuilt.
+- Builder docs mention Python plugins, but the Flatpak ships only the GJS loader (C loader unverified); plugin ABI is pinned to Builder 50 (upgrades require rebuild/retest).
 - Session bus is same-user accessible; the approval gate is not a defense against hostile local processes.
 - Builder 50 `ide_buffer_manager_find_buffer` is unsafe from GJS (transfer-full annotation on borrowed pointer); plugin uses `foreach` lookup — do not reintroduce.
 - In this project `IdeBuildManager.list_targets_async` returned null, so `project_info` reports build system `fallback`; use `build_targets_list` for the live pipeline build system (Meson, verified M3).
 - `diagnostics_get` columns are null when the provider reports none (codespell); `wait_ms` may wait the full timeout even when `fresh` is already true (observed 1191 ms for 1200 ms).
-- `buffer_close`/open-buffer `file_delete` close pages with `force_close`, release JS page/buffer wrappers, call `system.gc()` and wait for buffer unload; manually destroying the `IdeObjectBox` while a page wrapper lived caused double-dispose criticals — do not reintroduce.
-- `buffer_format` live check covered whole-buffer formatting (selection uses the same `format_selection_async` path; not separately exercised).
+- `buffer_close`/open-buffer `file_delete` close pages with `force_close`, release JS page/buffer wrappers, call `system.gc()` and wait for buffer unload; manually destroying the `IdeObjectBox` while a page wrapper lived caused double-dispose criticals — do not reintroduce; `buffer_format` live check covered whole-buffer formatting (selection uses the same path).
 
 ## Build / run / review
-Plugin: `./scripts/install.sh` copies `plugin/` into Builder's user plugin dir (idempotent; dev symlink also works); restart Builder after plugin changes: `flatpak kill org.gnome.Builder; flatpak run org.gnome.Builder [--project <dir>]`. README covers usage/gaps/config.
+Plugin: `./scripts/install.sh` copies `plugin/` into Builder's user plugin dir (idempotent; dev symlink also works); restart Builder after plugin changes: `flatpak kill org.gnome.Builder; flatpak run org.gnome.Builder [--project <dir>]`. Release: `./scripts/package-release.sh` builds `release/` universal tarball + npm tgz + checksums; README covers release-bundle/git-clone install, usage/gaps/config.
 Server: `cd mcp-server && npm install && npm run build`; run `node dist/index.js` (stdio). Checks: `npm run typecheck`, `npm test`, live `node scripts/smoke-reads.mjs PROGRESS.md`, M2 `node scripts/smoke-mutate.mjs <sandbox>`, M3 `node scripts/smoke-m3.mjs <meson-sandbox>`, M4 `node scripts/smoke-m4.mjs <project-root>`, M5 `node scripts/smoke-m5.mjs <git-repo>`, M6 `node scripts/demo-workflow.mjs [project-root]`, `node scripts/smoke-lifecycle.mjs [project-root]` (C9–C11; restarts Builder, leaves plugin installed), CR-1 `node scripts/demo-timer-app.mjs [project-root]` (creates/builds/runs Timer app via MCP), start test `node scripts/smoke-open-project.mjs` (Builder closed), latency `node scripts/bench-{status,reads,writes}.mjs 40`. Registered in OpenCode config `~/.config/opencode/opencode.json` as `gnome-builder-mcp`; Inspector smoke: `npx -y @modelcontextprotocol/inspector --cli node dist/index.js --method tools/call --tool-name builder_status`.
 
 ## Measurements (C15)

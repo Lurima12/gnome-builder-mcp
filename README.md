@@ -9,25 +9,76 @@ Personal MCP bridge that lets an AI client (OpenCode first) control a live GNOME
 - `git` on the host for R9 VCS tools.
 - Optional: `clangd`/`gdb` inside the Builder Flatpak for language/debug features (both ship with this Builder).
 
-## Install
+## Install from a release (universal, offline)
 
-From the repository root:
+Download the latest `gnome-builder-mcp-<version>-universal.tar.gz` (and `SHA256SUMS.txt`) from the GitHub Releases page:
+
+https://github.com/Lurima12/gnome-builder-mcp/releases
 
 ```bash
-./scripts/install.sh
-cd mcp-server
-npm install
-npm run build
+tar -xzf gnome-builder-mcp-0.1.0-universal.tar.gz
+cd gnome-builder-mcp-0.1.0
+./install.sh
 ```
 
-`scripts/install.sh` copies `plugin/` into Builder's user plugin directory `~/.var/app/org.gnome.Builder/data/gnome-builder/plugins/builder-mcp` (idempotent; replaces old copies/symlinks). Restart Builder after installing or changing the plugin:
+The bundle contains the Builder plugin, the prebuilt MCP server, production `node_modules`, and `install.sh` / `uninstall.sh`. `install.sh` is idempotent; it:
+
+- copies the plugin into `~/.var/app/org.gnome.Builder/data/gnome-builder/plugins/builder-mcp`
+- installs the self-contained server into `~/.local/share/gnome-builder-mcp/server`
+- creates the launcher `~/.local/bin/gnome-builder-mcp`
+
+Restart Builder after installing or changing the plugin:
 
 ```bash
 flatpak kill org.gnome.Builder 2>/dev/null || true
 flatpak run org.gnome.Builder --project /path/to/project
 ```
 
-Register the server in OpenCode (`~/.config/opencode/opencode.json`):
+Point any MCP-capable agent (OpenCode, Claude Desktop, Cursor, etc.) at the stdio launcher:
+
+```json
+{
+  "mcpServers": {
+    "gnome-builder-mcp": {
+      "command": "/home/<you>/.local/bin/gnome-builder-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+OpenCode form (`~/.config/opencode/opencode.json`):
+
+```json
+{
+  "mcp": {
+    "gnome-builder-mcp": {
+      "type": "local",
+      "command": ["/home/<you>/.local/bin/gnome-builder-mcp"],
+      "enabled": true
+    }
+  }
+}
+```
+
+The server speaks MCP over stdio only; stdout is reserved for protocol messages, logs go to stderr/state directory, and no network listener is opened.
+
+## Install from git clone
+
+Clone the public repository and install the plugin + build the server locally:
+
+```bash
+git clone https://github.com/Lurima12/gnome-builder-mcp.git
+cd gnome-builder-mcp
+./scripts/install.sh
+cd mcp-server
+npm ci
+npm run build
+```
+
+`scripts/install.sh` copies `plugin/` into Builder's user plugin directory (idempotent; replaces old copies/symlinks). Restart Builder as shown above.
+
+Register the built server in OpenCode (`~/.config/opencode/opencode.json`):
 
 ```json
 {
@@ -41,15 +92,38 @@ Register the server in OpenCode (`~/.config/opencode/opencode.json`):
 }
 ```
 
-Restart OpenCode after editing the config. The server speaks MCP over stdio only; stdout is reserved for protocol messages, logs go to stderr/state directory, and no network listener is opened.
+Generic MCP agent config:
+
+```json
+{
+  "mcpServers": {
+    "gnome-builder-mcp": {
+      "command": "node",
+      "args": ["/absolute/path/to/gnome-builder-mcp/mcp-server/dist/index.js"]
+    }
+  }
+}
+```
+
+Restart the agent after editing its MCP config.
 
 ## Uninstall
+
+Universal bundle install:
+
+```bash
+~/.local/share/gnome-builder-mcp/uninstall.sh
+```
+
+This removes the plugin, installed server, and launcher.
+
+Git clone / repository install:
 
 ```bash
 ./scripts/uninstall.sh
 ```
 
-This removes the plugin directory. Restart Builder to unload the plugin. Delete `mcp-server/` and the OpenCode config entry to remove the server.
+This removes the plugin directory. Restart Builder to unload the plugin. Delete `mcp-server/` and the agent config entry to remove the server.
 
 ## Configuration & approval modes
 
