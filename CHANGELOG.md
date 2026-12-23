@@ -8,3 +8,4 @@ All notable changes to this project are recorded here. Format follows Keep a Cha
   - Decisions K1–K8: full IDE scope, Builder plugin + TypeScript stdio MCP server, installed Flatpak 50 target, configurable confirmation modes, personal-first.
   - Requirement IDs R1–R12 and checks C1–C15 defined; milestones M0–M6 proposed.
 - 2026-12-23 — M0.1: minimal GJS Builder plugin (`plugin/`) loads from Builder's user plugin dir and answers D-Bus `Ping` (`org.gnome.Builder.Mcp`). Install path decided (K9), D5 resolved, A2 verified.
+- 2026-12-23 — M0.2: TypeScript MCP server (`mcp-server/`) with `builder_status` over D-Bus bridge; session-bus fallback and connect timeout; registered in OpenCode config.

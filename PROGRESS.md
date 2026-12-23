@@ -2,10 +2,10 @@
 
 ```
 STATE
-milestone:      M0 — feasibility spike (in progress)   updated: 2026-12-23   by: M0.1 done
-done:           M0.1 ping plugin loads in Builder 50; D-Bus Ping works; pack approved
-in flight:      M0.2 — TypeScript MCP server with builder_status over the bridge
-next:           scaffold mcp-server, verify D-Bus client on Node 26, test with MCP client
+milestone:      M0 — feasibility spike (in progress)   updated: 2026-12-23   by: M0.2 done
+done:           M0.1 ping plugin (D-Bus); M0.2 TS MCP server + builder_status via OpenCode-style stdio client
+in flight:      M0.3 — libide capability audit for R1–R11 + C15 latency baseline
+next:           audit libide APIs from 50.0 source/headers; measure baseline; resolve D1–D4
 blocked by:     none
 ```
 
@@ -49,14 +49,17 @@ Planned (confirm in M0): `plugin/`, `mcp-server/`, `shared/`, `scripts/`.
 | 2026-12-23 | Builder 50 source (`ide-application-plugins.c`) | Plugin search path includes user data dir `gnome-builder/plugins` in Flatpak; GJS loader enabled when typelibs load; `X-Builder-ABI=50`; plugin enabled default `true`. |
 | 2026-12-23 | M0.1 plugin install + Builder launch | GJS plugin loaded from `~/.var/app/org.gnome.Builder/data/gnome-builder/plugins/builder-mcp` (symlink to repo `plugin/`); log: `Loaded plugin "builder-mcp"`, `[builder-mcp] loaded plugin 0.0.1`, `exported /org/gnome/Builder/Mcp`. |
 | 2026-12-23 | M0.1 D-Bus ping | `gdbus call ... Mcp1.Call Ping '{}'` → `{"ok":true,"result":{"pong":true,"plugin_version":"0.0.1","protocol":1}}`; unknown method → `{"ok":false,"error":{"code":"unsupported",...}}`. |
-| M0 | M0.2 MCP handshake + `builder_status`, capability audit, baseline | in progress |
+| 2026-12-23 | M0.2 Node 26 + `dbus-next` probe | `dbus-next` 0.10.2 talks to plugin and maps missing service to `ServiceUnknown`; MCP SDK 1.32.3 on Node 26 works. |
+| 2026-12-23 | M0.2 MCP smoke (stdio client) | `tools/list` → `builder_status[read]`; `connected:true`, plugin 0.0.1, protocol 1, mode server. With `BUILDER_MCP_CONFIRM=client` → mode client; invalid value falls back to server. |
+| 2026-12-23 | M0.2 failure path | Dead D-Bus socket → `connected:false`, `code:not_connected` after 2 s connect timeout; server recovers (no restart). Discovered: MCP client strips `DBUS_SESSION_BUS_ADDRESS`; server now falls back to `$XDG_RUNTIME_DIR/bus`. |
+| M0 | M0.3 capability audit + baseline | in progress |
 
 ## Assumptions (confirm by / milestone)
 | Assumption | Confirm by |
 | --- | --- |
 | A1 OpenCode is the first MCP client and can launch local stdio servers. | M0 |
 | A2 Builder loads a GJS plugin from the user plugin directory without forking or adding permissions. **Verified 2026-12-23 (M0.1).** | done |
-| A3 Node 26 runs the TypeScript MCP SDK and a D-Bus client on this machine. | M0 |
+| A3 Node 26 runs the TypeScript MCP SDK and a D-Bus client on this machine. **Verified 2026-12-23 (M0.2).** | done |
 | A4 libide public APIs cover terminal and debugger control; otherwise gaps are reported before any fallback. | M0 |
 | A5 Builder CLI/D-Bus opens a project in the running instance. | M0/M1 |
 | A6 Personal use only; a license for future sharing is chosen later. | M6 |
@@ -68,7 +71,8 @@ Planned (confirm in M0): `plugin/`, `mcp-server/`, `shared/`, `scripts/`.
 - Session bus is same-user accessible; the approval gate is not a defense against hostile local processes.
 
 ## Build / run / review
-Plugin dev: repo `plugin/` symlinked to `~/.var/app/org.gnome.Builder/data/gnome-builder/plugins/builder-mcp`; restart Builder to reload. Full install/launch steps filled in M0.2/M6.
+Plugin dev: repo `plugin/` symlinked to `~/.var/app/org.gnome.Builder/data/gnome-builder/plugins/builder-mcp`; restart Builder to reload.
+Server: `cd mcp-server && npm install && npm run build`; run `node dist/index.js` (stdio). Registered in OpenCode config `~/.config/opencode/opencode.json` as `gnome-builder-mcp` (takes effect after OpenCode restart).
 
 ## Measurements
 None yet. M0 records baseline latency for `builder_status`, `buffer_read` (small file), `buffer_apply_edits`, `diagnostics_get`.
