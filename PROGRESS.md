@@ -4,7 +4,7 @@
 STATE
 milestone:      M3 build, run, terminal (done)   updated: 2026-12-23   by: M3 verified
 done:           M0 spike; M1 read-only core (4c35b74); M2 safe editing (de845c6); M3 R7/R8: build/run/jobs/terminal tools, plugin methods, ring buffers, 34 tests, live smoke, docs
-in flight:      none (M3 committed with this change)
+in flight:      none (CR-2 docs rule committed)
 next:           M4 search & code intelligence (R6): files_find, project_search, symbols_get, lsp_* reads, gated lsp_apply_action/lsp_rename/project_replace; verify libide/LSP reach
 blocked by:     none
 ```
@@ -39,6 +39,7 @@ Existing: `AGENTS.md`, `INTERFACE.md`, `ARCHITECTURE.md`, `CRITERIA.md`, `PROGRE
 | K8 | Milestones M0–M6 and one-slice-first order. | approved by user, 2026-12-23 |
 | K9 | Install plugin from user plugin dir `~/.var/app/org.gnome.Builder/data/gnome-builder/plugins/builder-mcp` (host); Flatpak extension not needed. | verified 2026-12-23 (D5 resolved) |
 | CR-1 | User wish (2026-12-23): after M3–M6 are complete, use the MCP to build, run and control a modern simple GTK + Libadwaita + Rust Timer app; MCP trigger auto-opens/runs the app and can type code/control it. Not started before M6. Cost: post-M6 validation demo; affects R1–R12 demo, C1–C5, C12. Approved: yes (user). | user, 2026-12-23 |
+| CR-2 | User rule (2026-12-23): tighten routine documentation updates and checkpoint behavior — live STATE checkpoint, immediate verification logging, same-change doc ownership, resume verification against repo state, pack line-budget check, evidence before done. Cost: process only; affects AGENTS.md rules and every R/C evidence trail. Approved: yes (user). | user, 2026-12-23 |
 
 ## Verification log
 | Date | Check | Result |
@@ -70,6 +71,7 @@ Existing: `AGENTS.md`, `INTERFACE.md`, `ARCHITECTURE.md`, `CRITERIA.md`, `PROGRE
 | 2026-12-23 | M3.1 typecheck + unit tests (`npm run typecheck && npm run build && npm test`) | Clean; 34 pass: config 4, approval/diff 2, registry 6 (M3 slice = 13 tools), tools 10, mutations 7, M3 5. Covers R7/R8 read/nav forwarding, build/run/cancel/terminal previews and C1–C5 (zero side effects on proposal, single-use apply, preview truthfulness, drift conflict, client mode), cursor chunking/dropped flags, job/terminal scoping, error mapping, annotations. |
 | 2026-12-23 | M3 live smoke (`scripts/smoke-m3.mjs /home/amr/.../m3-live-sandbox`, Builder 50 + plugin) | 38 tools. Rebuild job `succeeded` (5946 bytes, 6 chunks, apply 9.5 ms, `builder_status` 3.9 ms during build, `jobs.active` live). Targets `chatty,fail,hello,slow`, 1 config; 4 run commands, default `hello@exe`. Targeted `hello` build ok; target clean `unsupported`; project clean + rebuild ok. Run `hello` with install-before-run: `hello from builder`, exit 0, 3 chunks of ≤8 bytes. Second MCP server saw running `slow` job; cancel → `cancelled`; cancel again → `conflict`; early output captured. `fail` exit 3 + stderr `failing on purpose`. `chatty` 1,440,000 bytes; ring trimmed 391,424 (`dropped:true`, tail read ok). Terminal: open `sub` cwd, resize 120x35, input `echo TERMINAL_OK` + incremental `echo SECOND_OK` (no repeat), cwd drift `cd ..` → stale input `conflict` with no `STALE` sent, escape cwd `not_in_project`, close ended shell pid + list 0 + read `not_found`. Project switch marked active job `interrupted`. Final pending 0, active jobs 0. Builder log: no JS errors/criticals. |
 | 2026-12-23 | M3 C12/C15 latency | `builder_status` during rebuild 3.9 ms, during run 6.6 ms; build apply 9.5 ms, run apply 8.8 ms; all MCP calls returned without waiting for job completion. Well within read/write targets. |
+| 2026-12-23 | CR-2 docs rule added | `AGENTS.md` gains Checkpoint & documentation discipline (6 rules); CR-2 logged in PROGRESS/CHANGELOG; `wc -l` pack = 485 total, max file 144 ≤150. |
 
 ## Assumptions (confirm by / milestone)
 | Assumption | Confirm by |

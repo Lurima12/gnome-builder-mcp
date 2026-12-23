@@ -42,7 +42,13 @@ A change that breaks a higher rank is not made silently: report the conflict wit
 2. Update `PROGRESS.md` (STATE block, verification log) and `CHANGELOG.md`.
 3. One commit in Conventional Commits. Unverified work is committed as `wip(scope): ...`, never as finished.
 
-Before a long or risky operation (changing Builder state, reinstalling the plugin), write the STATE `in flight:` line first.
+## Checkpoint & documentation discipline
+- STATE block is the live checkpoint: update it before starting work, after every verified step, before/after long or risky operations, and before any pause/handoff. It always shows milestone, done, in flight (exact files/step), next, blocked by.
+- Log every verification run in `PROGRESS.md` immediately (date, command, short result; failures too) — never defer to stage end. Update known issues in the same turn.
+- Any behavior, tool contract, environment fact, decision or gap change updates its owning doc in the same change: `INTERFACE.md` (contract), `ARCHITECTURE.md` (internals/facts), `PROGRESS.md` (STATE/decisions/log), `CHANGELOG.md` (history). `CRITERIA.md` checks are never weakened.
+- On resume or context loss, re-read STATE and verify it against `git status`, recent commits and a fresh check before acting; fix stale STATE first.
+- Never claim done/fixed/passing without fresh command output recorded; unverified work stays `wip`.
+- Before commit run `wc -l` on the six pack files: each ≤150, total ≤500.
 
 ## Change control
 - New wish → `CR-n` with cost and affected R/C IDs; get explicit yes; log it; then build.
