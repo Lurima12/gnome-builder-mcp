@@ -375,6 +375,18 @@ async function openProjectWithRetry() {
   throw new Error(`builder_open_project failed after retries: ${JSON.stringify(last)}`);
 }
 
+async function waitBuildDryRun(timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  for (;;) {
+    const res = await call('build_start', { dry_run: true });
+    if (!res.isError && res.body?.dry_run) return res.body;
+    last = res.body;
+    if (Date.now() > deadline) throw new Error(`build pipeline not ready: ${JSON.stringify(last)}`);
+    await sleep(500);
+  }
+}
+
 async function waitJob(jobId, timeoutMs = 300000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -482,9 +494,9 @@ try {
   }
   summary.steps.typed_code = { edited_title_placeholder: typed, saved: true };
 
-  // 3. Prepare offline Cargo config pinned to Builder's builddir (shared by build and run).
+  // 3. Wait until Builder's Cargo pipeline is ready, then prepare offline config.
+  const dry = await waitBuildDryRun();
   if (!existsSync(join(root, '.cargo/config.toml'))) {
-    const dry = ok(await call('build_start', { dry_run: true }), 'build_start dry_run');
     const builddir = dry.preview.builddir;
     expect(typeof builddir === 'string' && builddir.length > 0, `missing builddir: ${JSON.stringify(dry.preview)}`);
     const cargoConfig = `[net]\noffline = true\n\n[build]\ntarget-dir = "${builddir}"\n`;
