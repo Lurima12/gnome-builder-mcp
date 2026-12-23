@@ -13,7 +13,7 @@ import system from 'system';
 
 const BUS_NAME = 'org.gnome.Builder.Mcp';
 const OBJECT_PATH = '/org/gnome/Builder/Mcp';
-const PLUGIN_VERSION = '0.0.1';
+const PLUGIN_VERSION = '0.1.0';
 const PROTOCOL_VERSION = 1;
 
 const NODE_XML = `

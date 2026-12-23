@@ -7,7 +7,7 @@ import { FlatpakBuilderLauncher } from './launcher.js';
 import { log } from './log.js';
 import { registerAllTools } from './tools/register.js';
 
-export const VERSION = '0.0.1';
+export const VERSION = '0.1.0';
 
 async function main(): Promise<void> {
   const config = loadConfig();

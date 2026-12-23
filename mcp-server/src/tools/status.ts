@@ -67,7 +67,7 @@ async function openProject(
   }
 
   try {
-    const result = await bridge.call<OpenProjectResult>('OpenProject', { path: abs });
+    const result = await bridge.call<OpenProjectResult>('OpenProject', { path: abs }, { timeoutMs: 15000 });
     if (!result.already_open) deps.approvals?.clear();
     return ok(result);
   } catch (error) {
@@ -112,7 +112,7 @@ async function openProject(
     );
   }
 
-  const result = await bridge.call<OpenProjectResult>('OpenProject', { path: abs });
+  const result = await bridge.call<OpenProjectResult>('OpenProject', { path: abs }, { timeoutMs: 15000 });
   if (!result.already_open) deps.approvals?.clear();
   return ok({ ...result, started_builder: true });
 }
