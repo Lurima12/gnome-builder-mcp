@@ -7,6 +7,7 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Ide from 'gi://Ide';
 import Panel from 'gi://Panel';
+import Peas from 'gi://Peas?version=2';
 import Vte from 'gi://Vte?version=3.91';
 import system from 'system';
 
@@ -4970,7 +4971,1215 @@ async function projectReplaceApply(app, params) {
   };
 }
 
+// ── Settings & notifications (R11) ────────────────────────────────────────────
+
+const SETTINGS_WHITELIST = [
+  { schema: 'org.gnome.builder.project', key: 'install-before-run', type: 'boolean', scope: 'context', description: 'Run build/install pipeline before running.' },
+  { schema: 'org.gnome.builder.project', key: 'verbose-logging', type: 'boolean', scope: 'context', description: 'Enable verbose pipeline logging.' },
+  { schema: 'org.gnome.builder.project', key: 'stop-signal', type: 'string', scope: 'context', choices: ['SIGKILL', 'SIGINT', 'SIGHUP', 'SIGUSR1', 'SIGUSR2', 'SIGABRT', 'SIGQUIT'], description: 'Signal sent to stop the running application.' },
+  { schema: 'org.gnome.builder.debug', key: 'insert-breakpoint-at-main', type: 'boolean', scope: 'context', description: 'Insert temporary breakpoint at main when debugging starts.' },
+  { schema: 'org.gnome.builder.debug', key: 'insert-breakpoint-at-warnings', type: 'boolean', scope: 'context', description: 'Insert breakpoint when GLib warnings are emitted.' },
+  { schema: 'org.gnome.builder.debug', key: 'insert-breakpoint-at-criticals', type: 'boolean', scope: 'context', description: 'Insert breakpoint when GLib criticals are emitted.' },
+  { schema: 'org.gnome.builder.editor', key: 'show-line-numbers', type: 'boolean', scope: 'global', description: 'Show line numbers in the editor.' },
+  { schema: 'org.gnome.builder.editor', key: 'show-relative-line-numbers', type: 'boolean', scope: 'global', description: 'Show relative line numbers in the editor.' },
+  { schema: 'org.gnome.builder.editor', key: 'highlight-current-line', type: 'boolean', scope: 'global', description: 'Highlight the line containing the cursor.' },
+  { schema: 'org.gnome.builder.editor', key: 'highlight-matching-brackets', type: 'boolean', scope: 'global', description: 'Highlight matching brackets.' },
+  { schema: 'org.gnome.builder.editor', key: 'wrap-text', type: 'string', scope: 'global', choices: ['never', 'whitespace', 'always'], description: 'Line wrapping mode in the editor.' },
+  { schema: 'org.gnome.builder.editor', key: 'auto-save', type: 'boolean', scope: 'global', description: 'Automatically save modified buffers.' },
+  { schema: 'org.gnome.builder.editor', key: 'auto-save-timeout', type: 'int', scope: 'global', minimum: 1, maximum: 999, description: 'Auto-save idle timeout in seconds.' },
+  { schema: 'org.gnome.builder.editor', key: 'use-custom-font', type: 'boolean', scope: 'global', description: 'Use a custom editor font.' },
+  { schema: 'org.gnome.builder.editor', key: 'font-name', type: 'string', scope: 'global', max_length: 200, description: 'Editor font description (Pango font name).' },
+  { schema: 'org.gnome.builder.editor', key: 'style-scheme-name', type: 'string', scope: 'global', max_length: 200, description: 'Editor style scheme name.' },
+  { schema: 'org.gnome.builder.terminal', key: 'scroll-on-keystroke', type: 'boolean', scope: 'global', description: 'Scroll terminal to bottom on keystroke.' },
+  { schema: 'org.gnome.builder.terminal', key: 'scroll-on-output', type: 'boolean', scope: 'global', description: 'Scroll terminal to bottom on output.' },
+  { schema: 'org.gnome.builder.terminal', key: 'allow-bold', type: 'boolean', scope: 'global', description: 'Allow bold text in the terminal.' },
+  { schema: 'org.gnome.builder.terminal', key: 'allow-hyperlink', type: 'boolean', scope: 'global', description: 'Allow clickable hyperlinks in the terminal.' },
+  { schema: 'org.gnome.builder.terminal', key: 'scrollback-lines', type: 'uint', scope: 'global', minimum: 0, maximum: 999999999, description: 'Number of terminal scrollback lines.' },
+];
+
+let notificationSeq = 1;
+
+function findWhitelistEntry(schema, key) {
+  if (typeof schema !== 'string' || schema.length === 0) {
+    throw new ToolError('invalid_params', 'schema must be a non-empty string.');
+  }
+  if (typeof key !== 'string' || key.length === 0) {
+    throw new ToolError('invalid_params', 'key must be a non-empty string.');
+  }
+  const schemaEntries = SETTINGS_WHITELIST.filter((e) => e.schema === schema);
+  if (schemaEntries.length === 0) {
+    throw new ToolError('unsupported', `Settings schema is not whitelisted: ${schema}`);
+  }
+  const entry = schemaEntries.find((e) => e.key === key);
+  if (!entry) {
+    throw new ToolError('unsupported', `Setting is not whitelisted: ${schema}/${key}`);
+  }
+  return entry;
+}
+
+function settingsBackend(ctx, entry) {
+  if (entry.scope === 'context') {
+    let settings = null;
+    try {
+      settings = ctx?.ref_settings?.(entry.schema) ?? null;
+    } catch {
+      settings = null;
+    }
+    if (!settings) {
+      throw new ToolError('unsupported', `Settings schema ${entry.schema} is not available for the active project.`);
+    }
+    return { kind: 'ide', obj: settings };
+  }
+  try {
+    return { kind: 'gio', obj: Gio.Settings.new(entry.schema) };
+  } catch (e) {
+    throw new ToolError('unsupported', `Settings schema ${entry.schema} is not installed: ${e?.message ?? e}`);
+  }
+}
+
+function readSettingValue(backend, entry) {
+  const obj = backend.obj;
+  switch (entry.type) {
+    case 'boolean':
+      return !!obj.get_boolean(entry.key);
+    case 'int':
+      return Number(obj.get_int(entry.key));
+    case 'uint':
+      return Number(obj.get_uint(entry.key));
+    case 'string': {
+      const value = obj.get_string(entry.key);
+      return typeof value === 'string' ? value : value == null ? '' : String(value);
+    }
+    default:
+      throw new ToolError('unsupported', `Unsupported setting type: ${entry.type}`);
+  }
+}
+
+function readSettingDefault(backend, entry) {
+  try {
+    const variant =
+      backend.kind === 'ide'
+        ? backend.obj.get_default_value(entry.key)
+        : backend.obj.get_default_value(entry.key);
+    if (!variant) return null;
+    const value = variant.deepUnpack ? variant.deepUnpack() : variant;
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+function writeSettingValue(backend, entry, value) {
+  const obj = backend.obj;
+  switch (entry.type) {
+    case 'boolean':
+      obj.set_boolean(entry.key, value);
+      return;
+    case 'int':
+      obj.set_int(entry.key, value);
+      return;
+    case 'uint':
+      if (backend.kind === 'ide') obj.set_uint(entry.key, value);
+      else obj.set_uint(entry.key, value);
+      return;
+    case 'string':
+      obj.set_string(entry.key, value);
+      return;
+    default:
+      throw new ToolError('unsupported', `Unsupported setting type: ${entry.type}`);
+  }
+}
+
+function validateSettingValue(entry, value) {
+  if (entry.type === 'boolean') {
+    if (typeof value !== 'boolean') {
+      throw new ToolError('invalid_params', `Value for ${entry.schema}/${entry.key} must be a boolean.`);
+    }
+    return value;
+  }
+  if (entry.type === 'string') {
+    if (typeof value !== 'string') {
+      throw new ToolError('invalid_params', `Value for ${entry.schema}/${entry.key} must be a string.`);
+    }
+    if (entry.max_length !== undefined && value.length > entry.max_length) {
+      throw new ToolError('invalid_params', `Value for ${entry.schema}/${entry.key} exceeds ${entry.max_length} characters.`);
+    }
+    if (entry.choices && !entry.choices.includes(value)) {
+      throw new ToolError('invalid_params', `Value for ${entry.schema}/${entry.key} must be one of: ${entry.choices.join(', ')}.`);
+    }
+    return value;
+  }
+  if (entry.type === 'int' || entry.type === 'uint') {
+    if (typeof value !== 'number' || !Number.isInteger(value)) {
+      throw new ToolError('invalid_params', `Value for ${entry.schema}/${entry.key} must be an integer.`);
+    }
+    if (entry.type === 'uint' && value < 0) {
+      throw new ToolError('invalid_params', `Value for ${entry.schema}/${entry.key} must be non-negative.`);
+    }
+    if (entry.minimum !== undefined && value < entry.minimum) {
+      throw new ToolError('invalid_params', `Value for ${entry.schema}/${entry.key} must be >= ${entry.minimum}.`);
+    }
+    if (entry.maximum !== undefined && value > entry.maximum) {
+      throw new ToolError('invalid_params', `Value for ${entry.schema}/${entry.key} must be <= ${entry.maximum}.`);
+    }
+    return value;
+  }
+  throw new ToolError('unsupported', `Unsupported setting type: ${entry.type}`);
+}
+
+function settingJson(entry, backend) {
+  const value = readSettingValue(backend, entry);
+  const out = {
+    schema: entry.schema,
+    key: entry.key,
+    type: entry.type,
+    value,
+    default: readSettingDefault(backend, entry),
+    description: entry.description,
+    scope: entry.scope,
+  };
+  if (entry.minimum !== undefined) out.minimum = entry.minimum;
+  if (entry.maximum !== undefined) out.maximum = entry.maximum;
+  if (entry.max_length !== undefined) out.max_length = entry.max_length;
+  if (entry.choices) out.choices = entry.choices;
+  return out;
+}
+
+function settingsGet(app, params) {
+  const wb = requireWorkbench(app);
+  let ctx = null;
+  try {
+    if (wb.has_project?.()) ctx = wb.get_context();
+  } catch {
+    ctx = null;
+  }
+  const schema = params?.schema;
+  const key = params?.key;
+  if (key !== undefined && schema === undefined) {
+    throw new ToolError('invalid_params', 'schema is required when key is provided.');
+  }
+  if (schema !== undefined && (typeof schema !== 'string' || schema.length === 0)) {
+    throw new ToolError('invalid_params', 'schema must be a non-empty string.');
+  }
+  if (key !== undefined && (typeof key !== 'string' || key.length === 0)) {
+    throw new ToolError('invalid_params', 'key must be a non-empty string.');
+  }
+  let entries = SETTINGS_WHITELIST;
+  if (schema !== undefined) {
+    if (key !== undefined) {
+      entries = [findWhitelistEntry(schema, key)];
+    } else {
+      entries = SETTINGS_WHITELIST.filter((e) => e.schema === schema);
+      if (entries.length === 0) {
+        throw new ToolError('unsupported', `Settings schema is not whitelisted: ${schema}`);
+      }
+    }
+  }
+  const settings = [];
+  const unavailable = [];
+  for (const entry of entries) {
+    try {
+      if (entry.scope === 'context' && !ctx) {
+        unavailable.push({ schema: entry.schema, key: entry.key, reason: 'no project open' });
+        if (key !== undefined) {
+          throw new ToolError('not_found', 'No project is open in Builder; project settings are unavailable.');
+        }
+        continue;
+      }
+      const backend = settingsBackend(ctx, entry);
+      settings.push(settingJson(entry, backend));
+    } catch (e) {
+      if (e instanceof ToolError && (e.code === 'not_found' || key !== undefined)) throw e;
+      unavailable.push({
+        schema: entry.schema,
+        key: entry.key,
+        reason: String(e?.message ?? e),
+      });
+    }
+  }
+  const out = {
+    schema: schema ?? null,
+    key: key ?? null,
+    count: settings.length,
+    settings,
+  };
+  if (unavailable.length > 0) out.unavailable = unavailable;
+  return out;
+}
+
+function settingsPlan(app, params) {
+  const schema = params?.schema;
+  const key = params?.key;
+  const value = params?.value;
+  const entry = findWhitelistEntry(schema, key);
+  const wb = requireWorkbench(app);
+  let ctx = null;
+  if (entry.scope === 'context') {
+    if (!wb.has_project?.()) {
+      throw new ToolError('not_found', 'No project is open in Builder; project settings require an open project.');
+    }
+    ctx = wb.get_context();
+  }
+  const backend = settingsBackend(ctx, entry);
+  const oldValue = readSettingValue(backend, entry);
+  const newValue = validateSettingValue(entry, value);
+  return {
+    schema: entry.schema,
+    key: entry.key,
+    type: entry.type,
+    scope: entry.scope,
+    description: entry.description,
+    old_value: oldValue,
+    new_value: newValue,
+    changed: oldValue !== newValue,
+  };
+}
+
+function settingsSet(app, params) {
+  const plan = settingsPlan(app, params);
+  const wb = requireWorkbench(app);
+  const ctx = wb.has_project?.() ? wb.get_context() : null;
+  const entry = findWhitelistEntry(plan.schema, plan.key);
+  if (params?.expected_old !== undefined) {
+    const same =
+      typeof params.expected_old === typeof plan.old_value &&
+      JSON.stringify(params.expected_old) === JSON.stringify(plan.old_value);
+    if (!same) {
+      throw new ToolError('conflict', `Setting ${plan.schema}/${plan.key} changed since preview.`, {
+        expected_old: params.expected_old,
+        actual: plan.old_value,
+      });
+    }
+  }
+  const backend = settingsBackend(ctx, entry);
+  writeSettingValue(backend, entry, plan.new_value);
+  const after = readSettingValue(backend, entry);
+  return {
+    changed: plan.old_value !== after,
+    schema: plan.schema,
+    key: plan.key,
+    type: plan.type,
+    old_value: plan.old_value,
+    new_value: after,
+  };
+}
+
+function notify(app, params) {
+  const wb = requireWorkbench(app);
+  const ctx = wb.has_project?.() ? wb.get_context() : wb.get_context?.() ?? null;
+  if (!ctx) throw new ToolError('not_found', 'No Builder context is available.');
+  const title = params?.title;
+  if (typeof title !== 'string' || title.trim().length === 0 || title.length > 200) {
+    throw new ToolError('invalid_params', 'title must be a non-empty string (max 200 chars).');
+  }
+  let body = '';
+  if (params?.body !== undefined) {
+    if (typeof params.body !== 'string' || params.body.length > 2000) {
+      throw new ToolError('invalid_params', 'body must be a string (max 2000 chars).');
+    }
+    body = params.body;
+  }
+  let iconName = 'dialog-information-symbolic';
+  if (params?.icon_name !== undefined) {
+    if (typeof params.icon_name !== 'string' || !/^[A-Za-z0-9._-]+$/.test(params.icon_name) || params.icon_name.length > 100) {
+      throw new ToolError('invalid_params', 'icon_name must be a simple icon name.');
+    }
+    iconName = params.icon_name;
+  }
+  let timeout = 5;
+  if (params?.timeout_seconds !== undefined) {
+    if (!Number.isInteger(params.timeout_seconds) || params.timeout_seconds < 1 || params.timeout_seconds > 60) {
+      throw new ToolError('invalid_params', 'timeout_seconds must be an integer between 1 and 60.');
+    }
+    timeout = params.timeout_seconds;
+  }
+  const urgent = params?.urgent === true;
+  const id = `builder-mcp-${Date.now()}-${notificationSeq++}`;
+  let notif;
+  try {
+    notif = new Ide.Notification();
+    notif.set_id(id);
+    notif.set_title(title);
+    notif.set_body(body);
+    notif.set_icon_name(iconName);
+    notif.set_urgent(urgent);
+    notif.attach(ctx);
+    notif.withdraw_in_seconds(timeout);
+  } catch (e) {
+    throw new ToolError('command_failed', `Could not show notification: ${e?.message ?? e}`);
+  }
+  return {
+    shown: true,
+    notification_id: id,
+    title,
+    body,
+    icon_name: iconName,
+    timeout_seconds: timeout,
+    urgent,
+  };
+}
+
+// ── Debugger (R10) ────────────────────────────────────────────────────────────
+
+const DEBUG_MOVEMENTS = {
+  continue: 1,
+  step_into: 2,
+  step_over: 3,
+  step_out: 4,
+};
+
+function debugBreakpointJson(bp, root) {
+  if (!bp) return null;
+  const file = bp.get_file?.() ?? null;
+  let filePath = null;
+  if (file) filePath = displayPath(root, file);
+  let address = null;
+  try {
+    const addr = bp.get_address?.() ?? 0;
+    address = addr ? String(addr) : null;
+  } catch {
+    address = null;
+  }
+  const fileName = bp.get_function?.() ?? null;
+  return {
+    id: bp.get_id?.() ?? null,
+    enabled: !!bp.get_enabled?.(),
+    mode: bp.get_mode?.() ?? 0,
+    disposition: bp.get_disposition?.() ?? 0,
+    file: filePath,
+    line: bp.get_line?.() ?? 0,
+    function: fileName,
+    condition: bp.get_spec?.() ?? null,
+    thread: bp.get_thread?.() ?? null,
+    address,
+  };
+}
+
+function collectBreakpointsFromModel(model, root) {
+  const out = [];
+  if (!model) return out;
+  let n = 0;
+  try {
+    n = model.get_n_items?.() ?? 0;
+  } catch {
+    n = 0;
+  }
+  for (let i = 0; i < n; i++) {
+    try {
+      const bp = model.get_item?.(i) ?? null;
+      if (bp) out.push(bp);
+    } catch {
+      /* ignore */
+    }
+  }
+  return out;
+}
+
+function collectAllBreakpoints(app, dm, dbg, root) {
+  const seen = new Set();
+  const out = [];
+  const add = (bp) => {
+    if (!bp) return;
+    const json = debugBreakpointJson(bp, root);
+    const key = json.id
+      ? `id:${json.id}`
+      : `loc:${json.file ?? ''}:${json.line}:${json.function ?? ''}:${json.condition ?? ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ bp, json });
+  };
+  if (dbg) {
+    try {
+      for (const bp of collectBreakpointsFromModel(dbg.get_breakpoints?.() ?? null, root)) add(bp);
+    } catch {
+      /* ignore */
+    }
+  }
+  try {
+    const wb = app.get_active_workbench?.() ?? null;
+    const ctx = wb?.get_context?.() ?? null;
+    if (ctx) {
+      const bm = Ide.BufferManager.from_context(ctx);
+      bm.foreach((buf) => {
+        try {
+          const file = buf.get_file?.() ?? null;
+          if (!file) return;
+          const bps = dm.get_breakpoints_for_file?.(file) ?? null;
+          if (!bps) return;
+          bps.foreach((item) => {
+            if (item) add(item);
+          });
+        } catch {
+          /* ignore */
+        }
+      });
+    }
+  } catch {
+    /* ignore */
+  }
+  out.sort((a, b) => {
+    const fa = a.json.file ?? '';
+    const fb = b.json.file ?? '';
+    return fa.localeCompare(fb) || (a.json.line ?? 0) - (b.json.line ?? 0);
+  });
+  return out;
+}
+
+function debuggerName(dbg) {
+  if (!dbg) return null;
+  try {
+    const name = dbg.get_display_name?.();
+    if (name) return name;
+  } catch {
+    /* ignore */
+  }
+  try {
+    return (dbg.constructor?.name ?? '').replace(/^unknown_/, '') || null;
+  } catch {
+    return null;
+  }
+}
+
+function debugStateSummary(dm, dbg) {
+  if (!dbg) return null;
+  let threads = null;
+  let breakpoints = null;
+  try {
+    threads = dbg.get_threads?.()?.get_n_items?.() ?? null;
+  } catch {
+    threads = null;
+  }
+  try {
+    breakpoints = dbg.get_breakpoints?.()?.get_n_items?.() ?? null;
+  } catch {
+    breakpoints = null;
+  }
+  let canMove = null;
+  try {
+    canMove = {
+      continue: !!dbg.get_can_move?.(DEBUG_MOVEMENTS.continue),
+      step_into: !!dbg.get_can_move?.(DEBUG_MOVEMENTS.step_into),
+      step_over: !!dbg.get_can_move?.(DEBUG_MOVEMENTS.step_over),
+      step_out: !!dbg.get_can_move?.(DEBUG_MOVEMENTS.step_out),
+    };
+  } catch {
+    canMove = null;
+  }
+  let selected = null;
+  try {
+    selected = dbg.get_selected_thread?.()?.get_id?.() ?? null;
+  } catch {
+    selected = null;
+  }
+  return {
+    display_name: debuggerName(dbg),
+    is_running: !!dbg.get_is_running?.(),
+    selected_thread_id: selected,
+    thread_count: threads,
+    breakpoint_count: breakpoints,
+    can_move: canMove,
+  };
+}
+
+function debugState(app) {
+  const { ctx, root } = requireProject(app);
+  const dm = Ide.DebugManager.from_context(ctx);
+  const dbg = dm.get_debugger?.() ?? null;
+  let supportsC = false;
+  try {
+    supportsC = !!dm.supports_language?.('c');
+  } catch {
+    supportsC = false;
+  }
+  return {
+    active: !!dm.get_active?.(),
+    project_root: root,
+    debugger: debugStateSummary(dm, dbg),
+    c_language_supported: supportsC,
+  };
+}
+
+async function listBackendBreakpoints(dbg, root) {
+  const raw = await timeoutPromise(
+    new Promise((resolve, reject) => {
+      dbg.list_breakpoints_async(null, (_source, res) => {
+        try {
+          resolve(dbg.list_breakpoints_finish(res));
+        } catch (e) {
+          reject(e);
+        }
+      });
+    }),
+    5000,
+    'list breakpoints'
+  );
+  return extractResultArray(raw).map((bp) => ({ bp, json: debugBreakpointJson(bp, root) }));
+}
+
+async function debugBreakpointsList(app) {
+  const { ctx, root } = requireProject(app);
+  const dm = Ide.DebugManager.from_context(ctx);
+  const dbg = dm.get_debugger?.() ?? null;
+  const active = !!dm.get_active?.();
+  if (active && dbg) {
+    try {
+      const backend = await listBackendBreakpoints(dbg, root);
+      return {
+        active,
+        debugger: debuggerName(dbg),
+        count: backend.length,
+        breakpoints: backend.map((x) => x.json),
+        source: 'backend',
+      };
+    } catch {
+      /* fall through to cached/open-buffer collection */
+    }
+  }
+  const all = collectAllBreakpoints(app, dm, dbg, root);
+  return {
+    active,
+    debugger: debuggerName(dbg),
+    count: all.length,
+    breakpoints: all.map((x) => x.json),
+  };
+}
+
+async function debugBreakpointPlan(app, params, mode) {
+  const { ctx, root } = requireProject(app);
+  const dm = Ide.DebugManager.from_context(ctx);
+  const dbg = dm.get_debugger?.() ?? null;
+  const active = !!dm.get_active?.();
+  if (!active || !dbg) {
+    throw new ToolError(
+      'unsupported',
+      'No active debug session. Builder 50 breakpoints can only be changed while a debugger is active (private add/remove breakpoint APIs are not introspectable).'
+    );
+  }
+  let all = [];
+  try {
+    all = await listBackendBreakpoints(dbg, root);
+  } catch {
+    all = collectAllBreakpoints(app, dm, dbg, root);
+  }
+  if (mode === 'remove') {
+    const breakpointId = params?.breakpoint_id;
+    const inputPath = params?.path;
+    const line = params?.line;
+    let found = null;
+    if (breakpointId !== undefined) {
+      if (typeof breakpointId !== 'string' || breakpointId.length === 0) {
+        throw new ToolError('invalid_params', 'breakpoint_id must be a non-empty string.');
+      }
+      found = all.find((x) => x.json.id === breakpointId) ?? null;
+    } else {
+      if (typeof inputPath !== 'string' || inputPath.length === 0) {
+        throw new ToolError('invalid_params', 'Provide breakpoint_id or path and line.');
+      }
+      if (!Number.isInteger(line) || line < 1) {
+        throw new ToolError('invalid_params', 'line must be a positive integer (1-based).');
+      }
+      const resolved = resolveProjectPath(root, inputPath, { mustExist: false });
+      found =
+        all.find(
+          (x) =>
+            x.json.file === resolved.rel &&
+            x.json.line === line &&
+            (params?.condition === undefined || x.json.condition === params.condition)
+        ) ?? null;
+    }
+    if (!found) {
+      throw new ToolError('not_found', 'No matching breakpoint is set.');
+    }
+    return {
+      mode: 'remove',
+      active: true,
+      debugger: debuggerName(dbg),
+      breakpoint: found.json,
+      breakpoint_obj: found.bp,
+      breakpoints: all.map((x) => x.json),
+    };
+  }
+  const inputPath = params?.path;
+  if (typeof inputPath !== 'string' || inputPath.length === 0) {
+    throw new ToolError('invalid_params', 'path is required.');
+  }
+  const line = params?.line;
+  if (!Number.isInteger(line) || line < 1 || line > 1000000) {
+    throw new ToolError('invalid_params', 'line must be a positive integer (1-based).');
+  }
+  let condition = null;
+  if (params?.condition !== undefined) {
+    if (typeof params.condition !== 'string' || params.condition.length > 500) {
+      throw new ToolError('invalid_params', 'condition must be a string (max 500 chars).');
+    }
+    condition = params.condition;
+  }
+  const resolved = resolveProjectPath(root, inputPath, { mustExist: true });
+  if (!GLib.file_test(resolved.path, GLib.FileTest.IS_REGULAR)) {
+    throw new ToolError('invalid_params', `Path is not a regular file: ${resolved.rel}`);
+  }
+  const existing = all.find((x) => x.json.file === resolved.rel && x.json.line === line) ?? null;
+  if (existing) {
+    throw new ToolError('conflict', `A breakpoint already exists at ${resolved.rel}:${line}.`, {
+      breakpoint: existing.json,
+    });
+  }
+  return {
+    mode: 'set',
+    active: true,
+    debugger: debuggerName(dbg),
+    path: resolved.rel,
+    abs_path: resolved.path,
+    line,
+    condition,
+    breakpoint_obj: dbg,
+    breakpoints: all.map((x) => x.json),
+  };
+}
+
+function debugBreakpointSetPlan(app, params) {
+  return debugBreakpointPlan(app, params, 'set');
+}
+
+function debugBreakpointRemovePlan(app, params) {
+  return debugBreakpointPlan(app, params, 'remove');
+}
+
+async function debugBreakpointSet(app, params) {
+  const plan = await debugBreakpointSetPlan(app, params);
+  const dbg = plan.breakpoint_obj;
+  if (params?.expected_debugger !== undefined && params.expected_debugger !== plan.debugger) {
+    throw new ToolError('conflict', 'Debugger changed since preview.');
+  }
+  const bp = new Ide.DebuggerBreakpoint();
+  try {
+    bp.set_mode?.(1);
+  } catch {
+    /* best-effort enum */
+  }
+  try {
+    bp.set_enabled?.(true);
+    bp.set_file?.(plan.abs_path);
+    bp.set_line?.(plan.line);
+    if (plan.condition) bp.set_spec?.(plan.condition);
+  } catch (e) {
+    throw new ToolError('command_failed', `Could not build breakpoint: ${e?.message ?? e}`);
+  }
+  try {
+    await timeoutPromise(
+      new Promise((resolve, reject) => {
+        dbg.insert_breakpoint_async(bp, null, (_source, res) => {
+          try {
+            resolve(dbg.insert_breakpoint_finish(res));
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }),
+      10000,
+      'insert breakpoint'
+    );
+  } catch (e) {
+    throw new ToolError('command_failed', `Breakpoint insert failed: ${e?.message ?? e}`);
+  }
+  const after = await debugBreakpointsList(app);
+  return {
+    set: true,
+    path: plan.path,
+    line: plan.line,
+    condition: plan.condition,
+    debugger: plan.debugger,
+    count: after.count,
+    breakpoints: after.breakpoints,
+  };
+}
+
+async function debugBreakpointRemove(app, params) {
+  const plan = await debugBreakpointRemovePlan(app, params);
+  const { ctx } = requireProject(app);
+  const dm = Ide.DebugManager.from_context(ctx);
+  const dbg = dm.get_debugger?.() ?? null;
+  if (!dbg || !dm.get_active?.()) {
+    throw new ToolError('unsupported', 'No active debug session.');
+  }
+  if (params?.expected_debugger !== undefined && params.expected_debugger !== plan.debugger) {
+    throw new ToolError('conflict', 'Debugger changed since preview.');
+  }
+  if (plan.breakpoint.id) {
+    const root = requireProject(app).root;
+    let current = [];
+    try {
+      current = await listBackendBreakpoints(dbg, root);
+    } catch {
+      current = collectAllBreakpoints(app, dm, dbg, root);
+    }
+    const match = current.find((x) => x.json.id === plan.breakpoint.id);
+    if (!match) throw new ToolError('conflict', 'Breakpoint disappeared since preview.');
+    try {
+      await timeoutPromise(
+        new Promise((resolve, reject) => {
+          dbg.remove_breakpoint_async(match.bp, null, (_source, res) => {
+            try {
+              resolve(dbg.remove_breakpoint_finish(res));
+            } catch (e) {
+              reject(e);
+            }
+          });
+        }),
+        10000,
+        'remove breakpoint'
+      );
+    } catch (e) {
+      throw new ToolError('command_failed', `Breakpoint remove failed: ${e?.message ?? e}`);
+    }
+  }
+  const after = await debugBreakpointsList(app);
+  return {
+    removed: true,
+    breakpoint: plan.breakpoint,
+    debugger: plan.debugger,
+    count: after.count,
+    breakpoints: after.breakpoints,
+  };
+}
+
+async function debugStartPlan(app, params) {
+  const { ctx, root } = requireProject(app);
+  const dm = Ide.DebugManager.from_context(ctx);
+  if (dm.get_active?.() || dm.get_debugger?.()) {
+    throw new ToolError('conflict', 'A debug session is already active.');
+  }
+  if (params?.command_id !== undefined) {
+    throw new ToolError('invalid_params', 'debug_start always uses the default run command.');
+  }
+  const plan = await runPlan(app, {});
+  let toolAvailable = false;
+  try {
+    const engine = Peas.Engine.get_default();
+    const info = engine?.get_plugin_info?.('debuggerui') ?? null;
+    if (info) {
+      try {
+        toolAvailable = !!info.is_loaded?.();
+      } catch {
+        toolAvailable = true;
+      }
+    }
+  } catch {
+    toolAvailable = false;
+  }
+  if (!toolAvailable) {
+    throw new ToolError('unsupported', 'Builder debugger run tool (debuggerui) is not available.');
+  }
+  let cSupported = false;
+  try {
+    cSupported = !!dm.supports_language?.('c');
+  } catch {
+    cSupported = false;
+  }
+  return {
+    ...plan,
+    active: false,
+    debug_tool_available: toolAvailable,
+    c_language_supported: cSupported,
+    project_root: root,
+  };
+}
+
+function forEachModelItem(model, fn) {
+  if (!model) return;
+  let n = 0;
+  try {
+    n = model.get_n_items?.() ?? 0;
+  } catch {
+    return;
+  }
+  for (let i = 0; i < n; i++) {
+    try {
+      const item = model.get_item?.(i) ?? null;
+      if (item) fn(item);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+async function debugStart(app, params) {
+  const plan = await debugStartPlan(app, params);
+  const { ctx } = requireProject(app);
+  const dm = Ide.DebugManager.from_context(ctx);
+  const rm = Ide.RunManager.from_context(ctx);
+  if (rm.get_busy?.()) {
+    throw new ToolError('builder_busy', 'Builder run manager is busy; stop the current run first.');
+  }
+  try {
+    const engine = Peas.Engine.get_default();
+    const info = engine?.get_plugin_info?.('debuggerui') ?? null;
+    if (!info) throw new Error('debuggerui plugin not loaded');
+    rm.set_run_tool_from_plugin_info(info);
+  } catch (e) {
+    throw new ToolError('unsupported', `Could not select debugger run tool: ${e?.message ?? e}`);
+  }
+  let runFinished = false;
+  let runError = null;
+  try {
+    rm.run_async(null, (_source, res) => {
+      runFinished = true;
+      try {
+        rm.run_finish(res);
+      } catch (e) {
+        runError = e;
+      }
+    });
+  } catch (e) {
+    throw new ToolError('command_failed', `Could not start debugger: ${e?.message ?? e}`);
+  }
+  const deadline = Date.now() + 8000;
+  for (;;) {
+    const dbg = dm.get_debugger?.() ?? null;
+    if (runFinished && runError) {
+      throw new ToolError('command_failed', `Debugger failed to start: ${runError?.message ?? runError}`);
+    }
+    if (dm.get_active?.() && dbg) {
+      return {
+        started: true,
+        active: true,
+        command_id: plan.command_id,
+        display_name: plan.display_name,
+        argv: plan.argv,
+        cwd: plan.cwd,
+        debugger: debugStateSummary(dm, dbg),
+      };
+    }
+    if (runFinished) {
+      return {
+        started: false,
+        active: false,
+        exited: true,
+        command_id: plan.command_id,
+        display_name: plan.display_name,
+        argv: plan.argv,
+        cwd: plan.cwd,
+        note: 'Run manager completed before a debugger became active.',
+      };
+    }
+    if (Date.now() >= deadline) {
+      throw new ToolError('timeout', 'Debugger did not become active within 8000 ms.');
+    }
+    await new Promise((resolve) => {
+      GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
+        resolve();
+        return GLib.SOURCE_REMOVE;
+      });
+    });
+  }
+}
+
+function debugControlPlan(app, params) {
+  const { ctx, root } = requireProject(app);
+  const dm = Ide.DebugManager.from_context(ctx);
+  const dbg = dm.get_debugger?.() ?? null;
+  if (!dm.get_active?.() || !dbg) {
+    throw new ToolError('conflict', 'No active debug session.');
+  }
+  const action = params?.action;
+  const valid = ['continue', 'pause', 'step_over', 'step_into', 'step_out', 'stop'];
+  if (typeof action !== 'string' || !valid.includes(action)) {
+    throw new ToolError('invalid_params', `action must be one of: ${valid.join(', ')}.`);
+  }
+  let movement = null;
+  if (action in DEBUG_MOVEMENTS) {
+    movement = DEBUG_MOVEMENTS[action];
+    let can = true;
+    try {
+      can = !!dbg.get_can_move?.(movement);
+    } catch {
+      can = true;
+    }
+    if (!can) {
+      throw new ToolError('conflict', `Debugger cannot perform action: ${action}.`);
+    }
+  }
+  return {
+    action,
+    movement,
+    active: true,
+    debugger: debuggerName(dbg),
+    is_running: !!dbg.get_is_running?.(),
+    project_root: root,
+  };
+}
+
+async function debugControl(app, params) {
+  const plan = debugControlPlan(app, params);
+  const { ctx } = requireProject(app);
+  const dm = Ide.DebugManager.from_context(ctx);
+  const dbg = dm.get_debugger?.() ?? null;
+  if (!dbg || !dm.get_active?.()) throw new ToolError('conflict', 'No active debug session.');
+  if (params?.expected_debugger !== undefined && params.expected_debugger !== plan.debugger) {
+    throw new ToolError('conflict', 'Debugger changed since preview.');
+  }
+  if (plan.action === 'stop') {
+    const rm = Ide.RunManager.from_context(ctx);
+    try {
+      rm.cancel();
+    } catch (e) {
+      throw new ToolError('command_failed', `Could not stop debugger: ${e?.message ?? e}`);
+    }
+    return { action: 'stop', stopped: true, debugger: plan.debugger };
+  }
+  try {
+    if (plan.action === 'pause') {
+      let group = null;
+      try {
+        const groups = dbg.get_thread_groups?.() ?? null;
+        forEachModelItem(groups, (item) => {
+          if (!group) group = item;
+        });
+      } catch {
+        group = null;
+      }
+      await timeoutPromise(
+        new Promise((resolve, reject) => {
+          dbg.interrupt_async(group, null, (_source, res) => {
+            try {
+              resolve(dbg.interrupt_finish(res));
+            } catch (e) {
+              reject(e);
+            }
+          });
+        }),
+        10000,
+        'pause debugger'
+      );
+      return { action: 'pause', paused: true, debugger: plan.debugger };
+    }
+    await timeoutPromise(
+      new Promise((resolve, reject) => {
+        dbg.move_async(plan.movement, null, (_source, res) => {
+          try {
+            resolve(dbg.move_finish(res));
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }),
+      20000,
+      `debugger ${plan.action}`
+    );
+    return { action: plan.action, moved: true, debugger: plan.debugger };
+  } catch (e) {
+    throw new ToolError('command_failed', `Debugger ${plan.action} failed: ${e?.message ?? e}`);
+  }
+}
+
+function debugVariableJson(v) {
+  return {
+    name: v.get_name?.() ?? '',
+    type_name: v.get_type_name?.() ?? null,
+    value: v.get_value?.() ?? null,
+    has_children: !!v.get_has_children?.(),
+  };
+}
+
+function debugFrameJson(f, root) {
+  let file = f.get_file?.() ?? null;
+  if (file) file = displayPath(root, file);
+  let args = [];
+  try {
+    const raw = f.get_args?.() ?? null;
+    if (raw) args = asArrayLike(raw).map((x) => String(x));
+  } catch {
+    args = [];
+  }
+  return {
+    depth: f.get_depth?.() ?? 0,
+    function: f.get_function?.() ?? null,
+    file,
+    line: f.get_line?.() ?? null,
+    address: f.get_address?.() ? String(f.get_address()) : null,
+    library: f.get_library?.() ?? null,
+    args,
+  };
+}
+
+async function debugStack(app, params) {
+  const { ctx, root } = requireProject(app);
+  const dm = Ide.DebugManager.from_context(ctx);
+  const dbg = dm.get_debugger?.() ?? null;
+  if (!dm.get_active?.() || !dbg) {
+    return {
+      active: false,
+      debugger: null,
+      threads: [],
+      frames: [],
+      locals: [],
+      params: [],
+    };
+  }
+  const threads = [];
+  try {
+    forEachModelItem(dbg.get_threads?.() ?? null, (thread) => {
+      threads.push({
+        id: thread.get_id?.() ?? null,
+        group: thread.get_group?.() ?? null,
+      });
+    });
+  } catch {
+    /* ignore */
+  }
+  let selectedId = null;
+  try {
+    selectedId = dbg.get_selected_thread?.()?.get_id?.() ?? null;
+  } catch {
+    selectedId = null;
+  }
+  let threadObj = null;
+  try {
+    threadObj = dbg.get_selected_thread?.() ?? null;
+  } catch {
+    threadObj = null;
+  }
+  if (params?.thread_id !== undefined && typeof params.thread_id === 'string' && params.thread_id.length > 0) {
+    let found = null;
+    try {
+      forEachModelItem(dbg.get_threads?.() ?? null, (thread) => {
+        if (!found && thread.get_id?.() === params.thread_id) found = thread;
+      });
+    } catch {
+      found = null;
+    }
+    if (!found) {
+      throw new ToolError('not_found', `No debug thread with id ${params.thread_id}.`);
+    }
+    threadObj = found;
+  }
+  if (!threadObj) {
+    return {
+      active: true,
+      debugger: debuggerName(dbg),
+      threads,
+      selected_thread_id: selectedId,
+      thread_id: null,
+      frames: [],
+      frame: null,
+      locals: [],
+      params: [],
+      note: 'No debug thread is selected or available yet.',
+    };
+  }
+  let framesRaw;
+  try {
+    framesRaw = await timeoutPromise(
+      new Promise((resolve, reject) => {
+        dbg.list_frames_async(threadObj, null, (_source, res) => {
+          try {
+            resolve(dbg.list_frames_finish(res));
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }),
+      10000,
+      'list frames'
+    );
+  } catch (e) {
+    const msg = String(e?.message ?? e);
+    if (/destroyed|disposed|not active/i.test(msg)) {
+      return {
+        active: false,
+        debugger: null,
+        threads: [],
+        frames: [],
+        locals: [],
+        params: [],
+        note: 'Debug session ended while reading the stack.',
+      };
+    }
+    throw new ToolError('command_failed', `Could not list frames: ${msg}`);
+  }
+  const frameObjs = extractResultArray(framesRaw);
+  const frames = frameObjs.map((f) => debugFrameJson(f, root));
+  let frameIndex = 0;
+  if (params?.frame_index !== undefined) {
+    if (!Number.isInteger(params.frame_index) || params.frame_index < 0) {
+      throw new ToolError('invalid_params', 'frame_index must be a non-negative integer.');
+    }
+    frameIndex = params.frame_index;
+  }
+  if (frameIndex >= frameObjs.length) {
+    throw new ToolError('invalid_range', `frame_index ${frameIndex} is outside available frames (0..${Math.max(0, frameObjs.length - 1)}).`);
+  }
+  const frameObj = frameObjs[frameIndex] ?? null;
+  let locals = [];
+  let callParams = [];
+  if (frameObj) {
+    try {
+      const localsRaw = await timeoutPromise(
+        new Promise((resolve, reject) => {
+          dbg.list_locals_async(threadObj, frameObj, null, (_source, res) => {
+            try {
+              resolve(dbg.list_locals_finish(res));
+            } catch (e) {
+              reject(e);
+            }
+          });
+        }),
+        10000,
+        'list locals'
+      );
+      locals = extractResultArray(localsRaw).map((v) => debugVariableJson(v));
+    } catch {
+      locals = [];
+    }
+    try {
+      const paramsRaw = await timeoutPromise(
+        new Promise((resolve, reject) => {
+          dbg.list_params_async(threadObj, frameObj, null, (_source, res) => {
+            try {
+              resolve(dbg.list_params_finish(res));
+            } catch (e) {
+              reject(e);
+            }
+          });
+        }),
+        10000,
+        'list params'
+      );
+      callParams = extractResultArray(paramsRaw).map((v) => debugVariableJson(v));
+    } catch {
+      callParams = [];
+    }
+  }
+  return {
+    active: true,
+    debugger: debuggerName(dbg),
+    threads,
+    selected_thread_id: selectedId,
+    thread_id: threadObj.get_id?.() ?? null,
+    frames,
+    frame: frameIndex < frames.length ? frames[frameIndex] : null,
+    frame_index: frameIndex,
+    locals,
+    params: callParams,
+  };
+}
+
 const HANDLERS = {
+  SettingsGet: (app, params) => settingsGet(app, params),
+  SettingsPlan: (app, params) => settingsPlan(app, params),
+  SettingsSet: (app, params) => settingsSet(app, params),
+  Notify: (app, params) => notify(app, params),
+  DebugState: (app) => debugState(app),
+  DebugBreakpointsList: (app) => debugBreakpointsList(app),
+  DebugBreakpointPlan: (app, params) => debugBreakpointSetPlan(app, params),
+  DebugBreakpointRemovePlan: (app, params) => debugBreakpointRemovePlan(app, params),
+  DebugBreakpointSet: (app, params) => debugBreakpointSet(app, params),
+  DebugBreakpointRemove: (app, params) => debugBreakpointRemove(app, params),
+  DebugStartPlan: (app, params) => debugStartPlan(app, params),
+  DebugStart: (app, params) => debugStart(app, params),
+  DebugControlPlan: (app, params) => debugControlPlan(app, params),
+  DebugControl: (app, params) => debugControl(app, params),
+  DebugStack: (app, params) => debugStack(app, params),
   FilesFind: (app, params) => projectFilesFind(app, params),
   ProjectSearch: (app, params) => projectSearch(app, params),
   SymbolsGet: (app, params) => symbolsGet(app, params),

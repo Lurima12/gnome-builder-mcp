@@ -2,10 +2,10 @@
 
 ```
 STATE
-milestone:      M4 search & code intelligence (done)   updated: 2026-12-23   by: M4 verified
-done:           M0 spike; M1 read-only core (4c35b74); M2 safe editing (de845c6); M3 build/run/terminal (a0004a4); CR-2 docs/checkpoint rule (dcd9156); M4 R6: search/symbols/hover/definition/code-actions/rename/project_replace, 40 tests, live smoke, docs
-in flight:      none (M4 committed with this change)
-next:           M5 VCS, debugger, settings (R9/R10/R11): git tools, debug tools, settings/notification; verify libide/debugger live
+milestone:      M5 VCS, debugger, settings (done)   updated: 2026-12-23   by: M5 verified
+done:           M0 spike; M1 read-only core (4c35b74); M2 safe editing (de845c6); M3 build/run/terminal (a0004a4); CR-2 docs rule (dcd9156); M4 R6 code intelligence (22ff8fb); M5 R9/R10/R11 git, debugger, settings/notifications, 44 tests, live smoke, docs
+in flight:      none (M5 committed with this change)
+next:           M6 hardening & personal v0.1.0: all C checks, full OpenCode workflow demo, install/uninstall scripts, README, gap review, then CR-1 Timer app validation
 blocked by:     none
 ```
 
@@ -20,7 +20,7 @@ Goal: an AI agent (OpenCode first) controls a live GNOME Builder 50.0 Flatpak th
 | M2 Safe editing | R4, R12 | C1–C7 pass: previews, two-step apply, conflicts, undo; client mode works opt-in. | **done** 2026-12-23 |
 | M3 Build, run, terminal | R7, R8 | Jobs read via cursors; C12 holds; mutation checks pass. | **done** 2026-12-23 |
 | M4 Search & code intelligence | R6 | Read tools plus gated action/rename/replace; gaps recorded. | **done** 2026-12-23 |
-| M5 VCS, debugger, settings | R9, R10, R11 | Git state/actions work; debugger/settings coverage per audit; approved gaps listed. | todo |
+| M5 VCS, debugger, settings | R9, R10, R11 | Git state/actions work; debugger/settings coverage per audit; approved gaps listed. | **done** 2026-12-23 |
 | M6 Hardening & personal v0.1.0 | all R/C | Full OpenCode demo (open → inspect → edit/save → build → test → terminal → commit); install/uninstall scripts; README; all C checks. | todo |
 
 ## File map
@@ -74,6 +74,8 @@ Existing: `AGENTS.md`, `INTERFACE.md`, `ARCHITECTURE.md`, `CRITERIA.md`, `PROGRE
 | 2026-12-23 | CR-2 docs rule added | `AGENTS.md` gains Checkpoint & documentation discipline (6 rules); CR-2 logged in PROGRESS/CHANGELOG; `wc -l` pack = 485 total, max file 144 ≤150. |
 | 2026-12-23 | M4.1 typecheck + unit tests (`npm run typecheck && npm run build && npm test`) | Clean; 40 pass: config 4, approval/diff 2, registry 7 (M4 slice = 9 tools), tools 10, mutations 7, M3 5, M4 5. Covers R6 read forwarding/hover/definition transforms/unsupported mapping, C1 zero side effects for `lsp_apply_action`/`lsp_rename`/`project_replace`, C2 single-use/replay/discard, C3 truthful previews, C4 drift conflict zero writes, C5 client mode + dry_run. |
 | 2026-12-23 | M4 live smoke (`scripts/smoke-m4.mjs /home/amr/.../m3-live-sandbox`, Builder 50 + plugin) | 47 tools. `files_find` main.c (2 matches/7 scanned); `project_search` literal + regex + glob (4 files scanned), no matches, `../` escapes `not_in_project`. `symbols_get` main function via `IdeClangSymbolResolver`, query filter, project scope open buffers, non-open `not_found`. `lsp_hover` printf header `/run/host/usr/include/stdio.h`, main symbol; `lsp_definition` main location. `lsp_code_actions`/`lsp_apply_action` `unsupported` (no C code action provider); `lsp_rename` `unsupported` (`clang-rename` missing in Flatpak). `project_replace`: dry-run no write, literal preview matches apply (3 replacements), replay `not_found`, regex capture `item(\d)`→`thing$1`, drift `conflict` with zero overwrite, no matches `not_found`, `max_replacements` guard; pending 0; Builder log no JS errors/criticals. |
+| 2026-12-23 | M5.1 typecheck + unit tests (`npm run typecheck && npm run build && npm test`) | Clean; 44 pass: config 4, approval/diff 2, registry 8 (M5 slice = 20 tools), tools 10, mutations 7, M3 5, M4 5, M5 3. Covers R9 reads/mutations on a real temp git repo (stage/unstage/commit/branch/switch/push to bare remote, path escape), R9 C1–C5 previews/drift/client mode, R10/R11 read/nav forwarding and C1–C5 for debug_breakpoint_set/remove, debug_start, debug_control, settings_set with mock bridge. |
+| 2026-12-23 | M5 live smoke (`scripts/smoke-m5.mjs /home/amr/.../m5-live-sandbox`, Builder 50 + plugin) | 67 tools. Git: clean status main/origin/main, branches/log, `../` `not_in_project`; untracked detected; stage dry-run/proposal staged nothing, apply staged + diff, replay `not_found`; unstage; commit drift `conflict` with HEAD unchanged, apply committed (`add scratch`), replay `not_found`; branch create/switch, push to bare remote verified by remote rev-parse, switch back main. Settings: get whitelisted value, non-whitelisted `unsupported`, dry-run preview, second client-mode server changed value → drift `conflict`, apply + verify + restore; notification shown. Debugger: inactive state/stack, breakpoint set inactive `unsupported`; enable `insert-breakpoint-at-main`, `debug_start` stops at main, breakpoint set `main.c:6`, duplicate `conflict`, continue hits breakpoint (stack frame main.c:6, locals/params arrays), step_over, breakpoint remove by id, stop; restore setting. Direct plugin probe also verified pause/interrupt + paused state. Pending 0; Builder log no JS errors/criticals. |
 
 ## Assumptions (confirm by / milestone)
 | Assumption | Confirm by |
@@ -81,13 +83,14 @@ Existing: `AGENTS.md`, `INTERFACE.md`, `ARCHITECTURE.md`, `CRITERIA.md`, `PROGRE
 | A1 OpenCode is the first MCP client and can launch local stdio servers. | M0 |
 | A2 Builder loads a GJS plugin from the user plugin directory without forking or adding permissions. **Verified 2026-12-23 (M0.1).** | done |
 | A3 Node 26 runs the TypeScript MCP SDK and a D-Bus client on this machine. **Verified 2026-12-23 (M0.2).** | done |
-| A4 libide public APIs cover terminal and debugger control; otherwise gaps are reported before any fallback. Partly verified 2026-12-23: APIs exist (D3/D4); runtime use confirmed M3/M5. | in progress |
+| A4 libide public APIs cover terminal and debugger control; otherwise gaps are reported before any fallback. **Verified 2026-12-23: terminal M3; debugger M5 (breakpoints active-session only, gap recorded in INTERFACE).** | done |
 | A5 Builder CLI/D-Bus opens a project in the running instance. **Verified 2026-12-23 (M1.1): `OpenProject` in running instance; server launches Flatpak `--project` when closed and polls `Ping`.** | done |
 | A6 Personal use only; a license for future sharing is chosen later. | M6 |
 
 ## Open questions / known issues
 - No blocking questions for M5. D4 debugger runtime wiring still to confirm in M5.
 - M4 gaps (live-verified): C has no code action provider; C rename provider exists but `clang-rename` is absent from the Builder Flatpak, so `lsp_rename` returns `unsupported`; `lsp_hover`/`lsp_definition` expose symbol-resolver data, not raw LSP payloads; `symbols_get` project scope scans open buffers (no public project-wide symbol index in libide).
+- M5 gaps (live-verified): `debug_breakpoint_set`/`remove` work only during an active debug session because Builder 50's `_ide_debug_manager_add_breakpoint/remove_breakpoint` are private (not in typelib); breakpoints are session-local; gdb debugger `get_display_name` is null so `debugger` reports the class name (`GbpGdbDebugger`); R9 git tools require the project root inside a git worktree (subdirectory prefix supported).
 - `terminal_resize` sets the VTE grid via `set_size`, but Builder's layout can re-assert its allocation on later redraw; `terminal_input` waits 400 ms after resize to avoid a VTE reflow race.
 - `terminal_open` starts `$SHELL -l`; user `.bashrc` prints `sh: npm: command not found` in the Flatpak login environment (harmless, host nvm not loaded).
 - Builder docs mention Python plugins, but the Flatpak ships only the GJS loader; C loader support is unverified.
@@ -101,7 +104,7 @@ Existing: `AGENTS.md`, `INTERFACE.md`, `ARCHITECTURE.md`, `CRITERIA.md`, `PROGRE
 
 ## Build / run / review
 Plugin dev: repo `plugin/` symlinked to `~/.var/app/org.gnome.Builder/data/gnome-builder/plugins/builder-mcp`; restart Builder to reload. Start: `flatpak run org.gnome.Builder` (optionally `--project <dir>`).
-Server: `cd mcp-server && npm install && npm run build`; run `node dist/index.js` (stdio). Checks: `npm run typecheck`, `npm test`, live `node scripts/smoke-reads.mjs PROGRESS.md`, live M2 `node scripts/smoke-mutate.mjs <project-root>` (project open in Builder; scratch files cleaned), live M3 `node scripts/smoke-m3.mjs <project-root>` (Meson project with `hello`, `slow`, `chatty`, `fail` executables open in Builder), live M4 `node scripts/smoke-m4.mjs <project-root>` (project open in Builder; scratch files cleaned), start test `node scripts/smoke-open-project.mjs` (Builder closed), latency `node scripts/bench-reads.mjs 40 PROGRESS.md`, write latency `node scripts/bench-writes.mjs 40`. Registered in OpenCode config `~/.config/opencode/opencode.json` as `gnome-builder-mcp` (takes effect after OpenCode restart; backup saved beside it).
+Server: `cd mcp-server && npm install && npm run build`; run `node dist/index.js` (stdio). Checks: `npm run typecheck`, `npm test`, live `node scripts/smoke-reads.mjs PROGRESS.md`, live M2 `node scripts/smoke-mutate.mjs <project-root>` (project open in Builder; scratch files cleaned), live M3 `node scripts/smoke-m3.mjs <project-root>` (Meson project with `hello`, `slow`, `chatty`, `fail` executables open in Builder), live M4 `node scripts/smoke-m4.mjs <project-root>` (project open in Builder; scratch files cleaned), live M5 `node scripts/smoke-m5.mjs <project-root>` (git repo with origin remote and C/hello default run command open in Builder), start test `node scripts/smoke-open-project.mjs` (Builder closed), latency `node scripts/bench-reads.mjs 40 PROGRESS.md`, write latency `node scripts/bench-writes.mjs 40`. Registered in OpenCode config `~/.config/opencode/opencode.json` as `gnome-builder-mcp` (takes effect after OpenCode restart; backup saved beside it).
 Inspector smoke: `npx -y @modelcontextprotocol/inspector --cli node dist/index.js --method tools/call --tool-name builder_status` (run from `mcp-server/`).
 
 ## Measurements (C15)

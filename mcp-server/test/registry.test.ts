@@ -169,3 +169,38 @@ test('M4 registry slice is exactly R6 search and code-intelligence tools', () =>
   assert.equal(TOOL_KINDS.project_replace, 'mutate');
   assert.equal(TOOL_KINDS.project_search, 'read');
 });
+
+test('M5 registry slice is exactly R9 git, R10 debugger and R11 settings tools', () => {
+  const m5 = TOOL_REGISTRY.filter((entry) => entry.milestone === 'M5');
+  assert.deepEqual(
+    m5.map((entry) => entry.name).sort(),
+    [
+      'debug_breakpoint_remove',
+      'debug_breakpoint_set',
+      'debug_breakpoints_list',
+      'debug_control',
+      'debug_stack',
+      'debug_start',
+      'debug_state',
+      'git_branch_create',
+      'git_branches',
+      'git_commit',
+      'git_diff',
+      'git_log',
+      'git_push',
+      'git_stage',
+      'git_status',
+      'git_switch_branch',
+      'git_unstage',
+      'notification_show',
+      'settings_get',
+      'settings_set',
+    ]
+  );
+  assert.equal(m5.length, 20);
+  assert.ok(m5.every((entry) => ['R9', 'R10', 'R11'].includes(entry.requirement)));
+  assert.equal(TOOL_KINDS.notification_show, 'nav');
+  assert.equal(TOOL_KINDS.settings_set, 'mutate');
+  assert.equal(TOOL_KINDS.git_commit, 'mutate');
+  assert.equal(TOOL_KINDS.debug_control, 'mutate');
+});

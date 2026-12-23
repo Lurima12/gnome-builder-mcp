@@ -12,6 +12,9 @@ import { R4_MUTATIONS } from './r4.js';
 import { R6_MUTATIONS, registerR6ReadTools } from './r6.js';
 import { R7_MUTATIONS, registerR7ReadTools } from './r7.js';
 import { R8_MUTATIONS, registerR8ReadNavTools } from './r8.js';
+import { R9_MUTATIONS, registerR9ReadTools } from './r9.js';
+import { R10_MUTATIONS, registerR10ReadTools } from './r10.js';
+import { R11_MUTATIONS, registerR11ReadNavTools } from './r11.js';
 import { registerStatusTools } from './status.js';
 
 export interface ToolDeps {
@@ -29,7 +32,15 @@ export function registerAllTools(server: McpServer, deps: ToolDeps): void {
   const approvals = deps.approvals ?? new ApprovalEngine(deps.config.approvalTtlSeconds * 1000, deps.now);
   const ctx: MutationContext = { bridge: deps.bridge, config: deps.config, approvals };
   const definitions = new Map<string, MutationDefinition>();
-  for (const def of [...R4_MUTATIONS, ...R6_MUTATIONS, ...R7_MUTATIONS, ...R8_MUTATIONS]) {
+  for (const def of [
+    ...R4_MUTATIONS,
+    ...R6_MUTATIONS,
+    ...R7_MUTATIONS,
+    ...R8_MUTATIONS,
+    ...R9_MUTATIONS,
+    ...R10_MUTATIONS,
+    ...R11_MUTATIONS,
+  ]) {
     definitions.set(def.name, def);
   }
 
@@ -40,6 +51,9 @@ export function registerAllTools(server: McpServer, deps: ToolDeps): void {
   registerR6ReadTools(server, deps.bridge);
   registerR7ReadTools(server, deps.bridge);
   registerR8ReadNavTools(server, deps.bridge);
+  registerR9ReadTools(server, deps.bridge);
+  registerR10ReadTools(server, deps.bridge);
+  registerR11ReadNavTools(server, deps.bridge);
   for (const def of definitions.values()) registerMutationTool(server, def, ctx);
   registerApprovalTools(server, ctx, definitions);
 }

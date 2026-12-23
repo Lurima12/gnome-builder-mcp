@@ -98,24 +98,26 @@ Only Builder terminal pages of the active project are listed; terminals are scop
 | `git_branch_create` / `git_switch_branch` | mutate | Create/switch branch. |
 | `git_push` | mutate | Push current branch to its upstream/remote. |
 
-Backed by Builder's VCS API where sufficient, otherwise `git` in the project root (verified in M0); results always reflect the real repository.
+Backed by `git` CLI executed in the project root (no shell; args array; project subdirectories supported via repo prefix). Path params are validated inside project root; stage/unstage/switch/commit/push previews show exact command + cwd + state binding (file snapshots, status/index diff hashes); drift returns `conflict`. `git_push` uses the current upstream, or `origin`/optional `remote` with `--set-upstream`. Non-repos return `not_found`.
 ## R10 — Debugger
 | Tool | Kind | Behavior |
 | --- | --- | --- |
-| `debug_state` | read | Active session, debugger name, state, supported actions. |
-| `debug_breakpoints_list` | read | Breakpoints with file, line, condition. |
-| `debug_breakpoint_set` / `debug_breakpoint_remove` | mutate | Add/remove a breakpoint. |
-| `debug_start` | mutate | Start debugging the default run target. |
+| `debug_state` | read | Active session, debugger name/type, running state, selected thread, breakpoint/thread counts, movement capabilities. |
+| `debug_breakpoints_list` | read | Breakpoints with id, enabled, mode, file, line, function, condition/spec, thread, address (active backend list when debugging). |
+| `debug_breakpoint_set` / `debug_breakpoint_remove` | mutate | Add/remove a breakpoint (by id or path+line, optional condition) in the active debug session. |
+| `debug_start` | mutate | Start debugging the default run target via Builder's debugger run tool; returns once the debugger is active. |
 | `debug_control` | mutate | `continue | pause | step_over | step_into | step_out | stop`. |
-| `debug_stack` | read | Threads/frames, plus locals/backtrace where supported. |
+| `debug_stack` | read | Threads/frames plus locals/params for the selected/requested frame; inactive session returns `active:false` with empty lists. |
 
-Exact coverage is fixed by the M0 libide audit and recorded here; anything libide cannot expose is listed as a gap, not simulated.
+`debug_start` previews command, argv and cwd; `debug_control` previews action and debugger. Live gap: Builder 50 exposes no public add/remove breakpoint API, so `debug_breakpoint_set`/`remove` work only during an active debug session and breakpoints are session-local; no debugger is simulated.
 ## R11 — Settings & notifications
 | Tool | Kind | Behavior |
 | --- | --- | --- |
-| `settings_get` | read | Read whitelisted Builder preferences (schema, key, value, description). |
-| `settings_set` | mutate | Change a whitelisted preference; preview shows old → new. |
-| `notification_show` | nav | Show a short Builder notification to the user. |
+| `settings_get` | read | Read whitelisted Builder preferences (schema, key, type, value, default, description, scope, range/choices). |
+| `settings_set` | mutate | Change a whitelisted preference; preview shows old → new value and binds the old value. |
+| `notification_show` | nav | Show a short Builder notification (`title`, optional `body`, `icon_name`, `timeout_seconds` default 5 max 60, `urgent`). |
+
+The whitelist is fixed in the plugin (project/debug/editor/terminal settings: booleans, strings/choices, int/uint ranges); unknown or non-whitelisted keys return `unsupported`. `notification_show` attaches an `Ide.Notification` to the Builder context and auto-withdraws after the timeout.
 ## R12 — Approval & policy
 Every tool is classified `read`/`nav` (free) or `mutate` (gated) in one code-owned registry.
 
