@@ -51,17 +51,17 @@ File tools handle regular files only, require an existing parent directory, reje
 ## R6 — Search, symbols & code intelligence
 | Tool | Kind | Behavior |
 | --- | --- | --- |
-| `files_find` | read | Fuzzy file lookup under the project. |
-| `project_search` | read | Literal/regex search with glob filters; matches grouped by file, with limits and a truncation flag. |
-| `symbols_get` | read | Symbols for a file or the project (outline/workspace). |
-| `lsp_hover` | read | Hover/type info at a location. |
-| `lsp_definition` | read | Definition locations for the symbol at a location. |
-| `lsp_code_actions` | read | Available code actions at a range. |
-| `lsp_apply_action` | mutate | Apply one previously listed code action. |
-| `lsp_rename` | mutate | Rename a symbol at a location; preview is the multi-file diff. |
-| `project_replace` | mutate | Preview and apply search/replace across project files. |
+| `files_find` | read | Fuzzy file lookup under the project (`query`, optional `path`, `limit` default 50 max 500); scored paths, scanned count, truncation flag. |
+| `project_search` | read | Literal/regex search with `path`/`glob` filters, `case_sensitive`, `max_results` (default 200 max 1000); matches grouped by file with 1-based line/column, snippet, truncation flag. |
+| `symbols_get` | read | Symbols for an open buffer (`scope:file` default) or all open project buffers (`scope:project`) via language symbol resolvers; optional `query` filter and `limit`; project scope scans open buffers (no libide project-wide symbol index). |
+| `lsp_hover` | read | Symbol info at 1-based `line`/`column` in an open buffer via symbol resolver: name, kind, declaration/header location (`source:builder_symbol_resolver`); raw LSP hover text is not exposed by Builder 50. |
+| `lsp_definition` | read | Deduplicated definition/header locations for the symbol at 1-based `line`/`column` in an open buffer. |
+| `lsp_code_actions` | read | Code actions for an open buffer from the language provider; returns `unsupported` when no provider exists. |
+| `lsp_apply_action` | mutate | Apply one listed action by `action_index` or unique `action_title`; preview names the action and buffer guard; drift returns `conflict`. |
+| `lsp_rename` | mutate | Rename symbol at 1-based `line`/`column` via language rename provider; preview is multi-file unified diffs; apply rewrites files atomically and reloads clean open buffers. Requires a clean open buffer. |
+| `project_replace` | mutate | Preview/apply literal or regex replacement across project text files (`path`/`glob`, `case_sensitive`, `max_replacements` default 1000 max 5000); preview shows per-file unified diffs; apply rewrites files atomically and reloads clean open buffers. |
 
-Capabilities depend on language support present in Builder; unsupported requests return `unsupported`, never a guessed result.
+Capabilities depend on language support present in Builder; unsupported requests return `unsupported`, never a guessed result. Live gaps in this Flatpak: no C code action provider; C rename provider exists but `clang-rename` binary is absent (`unsupported`); hover/definition expose symbol-resolver data, not raw LSP payloads. Search/symbol tools skip `SKIP_DIRS`, symlinks, binary/non-UTF-8 and files >2 MiB; refactors require clean open buffers (dirty blocks with `conflict`).
 ## R7 — Build, run & jobs
 | Tool | Kind | Behavior |
 | --- | --- | --- |

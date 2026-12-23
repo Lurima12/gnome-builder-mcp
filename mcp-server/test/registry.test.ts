@@ -146,3 +146,26 @@ test('M3 registry slice is exactly R7 jobs and R8 terminal tools', () => {
   assert.equal(TOOL_KINDS.terminal_input, 'mutate');
   assert.equal(TOOL_KINDS.build_start, 'mutate');
 });
+
+test('M4 registry slice is exactly R6 search and code-intelligence tools', () => {
+  const m4 = TOOL_REGISTRY.filter((entry) => entry.milestone === 'M4');
+  assert.deepEqual(
+    m4.map((entry) => entry.name).sort(),
+    [
+      'files_find',
+      'lsp_apply_action',
+      'lsp_code_actions',
+      'lsp_definition',
+      'lsp_hover',
+      'lsp_rename',
+      'project_replace',
+      'project_search',
+      'symbols_get',
+    ]
+  );
+  assert.ok(m4.every((entry) => entry.requirement === 'R6'));
+  assert.equal(TOOL_KINDS.lsp_apply_action, 'mutate');
+  assert.equal(TOOL_KINDS.lsp_rename, 'mutate');
+  assert.equal(TOOL_KINDS.project_replace, 'mutate');
+  assert.equal(TOOL_KINDS.project_search, 'read');
+});

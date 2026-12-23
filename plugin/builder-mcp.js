@@ -3575,7 +3575,1412 @@ function terminalClose(app, params) {
 
 // ── Dispatch & D-Bus export ───────────────────────────────────────────────────
 
+// ── Search, symbols & code intelligence (R6) ──────────────────────────────────
+
+const SYMBOL_KINDS = [
+  'none', 'alias', 'array', 'boolean', 'class', 'constant', 'constructor', 'enum',
+  'enum_value', 'field', 'file', 'function', 'header', 'interface', 'macro', 'method',
+  'module', 'namespace', 'number', 'package', 'property', 'scalar', 'string', 'struct',
+  'template', 'union', 'variable', 'keyword', 'ui_attributes', 'ui_child', 'ui_item',
+  'ui_menu', 'ui_menu_attribute', 'ui_object', 'ui_packing', 'ui_property', 'ui_section',
+  'ui_signal', 'ui_style', 'ui_style_class', 'ui_submenu', 'ui_template', 'xml_attribute',
+  'xml_declaration', 'xml_element', 'xml_comment', 'xml_cdata', 'object', 'event',
+  'operator', 'type_param',
+];
+const MAX_SCAN_FILES = 20000;
+const MAX_REFACTOR_TEXT_BYTES = 4 * 1024 * 1024;
+const YIELD_EVERY = 250;
+
+function yieldIdle() {
+  return new Promise((resolve) => {
+    GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+      resolve();
+      return GLib.SOURCE_REMOVE;
+    });
+  });
+}
+
+function timeoutPromise(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+      if (!done) {
+        done = true;
+        reject(new ToolError('timeout', `${label} timed out after ${ms} ms.`));
+      }
+      return GLib.SOURCE_REMOVE;
+    });
+    Promise.resolve(promise).then(
+      (value) => {
+        if (done) return;
+        done = true;
+        try { GLib.source_remove(timer); } catch { /* ignore */ }
+        resolve(value);
+      },
+      (error) => {
+        if (done) return;
+        done = true;
+        try { GLib.source_remove(timer); } catch { /* ignore */ }
+        reject(error);
+      }
+    );
+  });
+}
+
+function asArrayLike(value) {
+  if (!value) return [];
+  if (Array.isArray(value)) return value;
+  const out = [];
+  try {
+    const len = value.length ?? value.len ?? 0;
+    for (let i = 0; i < len; i++) out.push(value[i]);
+  } catch {
+    /* ignore */
+  }
+  return out;
+}
+
+function extractResultArray(value) {
+  if (Array.isArray(value) && value.length === 2 && typeof value[0] === 'boolean') {
+    return asArrayLike(value[1]);
+  }
+  return asArrayLike(value);
+}
+
+function extractBytes(res) {
+  const candidates = Array.isArray(res) ? res : [res];
+  for (const c of candidates) {
+    if (!c) continue;
+    if (c instanceof Uint8Array) return c;
+    if (ArrayBuffer.isView(c)) return new Uint8Array(c.buffer, c.byteOffset, c.byteLength);
+    if (typeof c === 'string') return new TextEncoder().encode(c);
+  }
+  if (res && typeof res.get_data === 'function') {
+    try {
+      return new Uint8Array(res.get_data());
+    } catch {
+      /* ignore */
+    }
+  }
+  return new Uint8Array();
+}
+
+async function loadTextAsync(abs, maxBytes) {
+  const file = Gio.File.new_for_path(abs);
+  let info;
+  try {
+    info = file.query_info(
+      'standard::type,standard::size',
+      Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+      null
+    );
+  } catch {
+    return { ok: false, reason: 'stat' };
+  }
+  if (info.get_file_type() !== Gio.FileType.REGULAR) return { ok: false, reason: 'not_regular' };
+  if (info.get_size() > maxBytes) return { ok: false, reason: 'too_large' };
+  let res;
+  try {
+    res = await new Promise((resolve, reject) => {
+      file.load_contents_async(null, (_source, asyncRes) => {
+        try {
+          resolve(file.load_contents_finish(asyncRes));
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+  } catch {
+    return { ok: false, reason: 'read_error' };
+  }
+  const bytes = extractBytes(res);
+  if (bytes.includes(0)) return { ok: false, reason: 'binary' };
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return { ok: false, reason: 'not_utf8' };
+  }
+  return { ok: true, text, size: bytes.length };
+}
+
+async function collectProjectEntries(root, startAbs, startRel) {
+  const files = [];
+  let truncated = false;
+  let seen = 0;
+  const stack = [{ dir: startAbs, rel: startRel }];
+  while (stack.length > 0) {
+    const { dir, rel } = stack.pop();
+    let enumerator;
+    try {
+      enumerator = Gio.File.new_for_path(dir).enumerate_children(
+        'standard::name,standard::type,standard::size',
+        Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+        null
+      );
+    } catch {
+      continue;
+    }
+    const children = [];
+    try {
+      while (true) {
+        const info = enumerator.next_file(null);
+        if (!info) break;
+        children.push({
+          name: info.get_name(),
+          type: info.get_file_type(),
+          size: info.get_size(),
+        });
+        if (children.length >= 10000) {
+          truncated = true;
+          break;
+        }
+      }
+    } catch {
+      /* stop directory */
+    }
+    try {
+      enumerator.close(null);
+    } catch {
+      /* ignore */
+    }
+    children.sort((a, b) => a.name.localeCompare(b.name));
+    for (let i = children.length - 1; i >= 0; i--) {
+      const child = children[i];
+      seen += 1;
+      if (seen % YIELD_EVERY === 0) await yieldIdle();
+      if (files.length >= MAX_SCAN_FILES) {
+        truncated = true;
+        break;
+      }
+      const childRel = rel ? `${rel}/${child.name}` : child.name;
+      const abs = `${dir}/${child.name}`;
+      if (child.type === Gio.FileType.DIRECTORY) {
+        if (SKIP_DIRS.has(child.name)) continue;
+        stack.push({ dir: abs, rel: childRel });
+      } else if (child.type === Gio.FileType.REGULAR) {
+        files.push({ abs, rel: childRel, size: child.size });
+      }
+    }
+    if (files.length >= MAX_SCAN_FILES) {
+      truncated = true;
+      break;
+    }
+  }
+  // Restore lexicographic DFS ordering for deterministic result lists.
+  files.sort((a, b) => a.rel.localeCompare(b.rel));
+  return { files, truncated };
+}
+
+function localRelOf(startRel, rel) {
+  if (!startRel) return rel;
+  if (rel === startRel) return '';
+  return rel.startsWith(`${startRel}/`) ? rel.slice(startRel.length + 1) : rel;
+}
+
+function normalizeScanRequest(root, params) {
+  const query = params?.query;
+  if (typeof query !== 'string' || query.length === 0) {
+    throw new ToolError('invalid_params', 'query must be a non-empty string.');
+  }
+  if (query.length > 500) throw new ToolError('invalid_params', 'query must be at most 500 characters.');
+  const inputPath = params?.path ?? '';
+  if (typeof inputPath !== 'string') throw new ToolError('invalid_params', 'path must be a string.');
+  const start = resolveProjectPath(root, inputPath, { allowRoot: true, mustExist: true });
+  if (!GLib.file_test(start.path, GLib.FileTest.IS_DIR)) {
+    throw new ToolError('not_found', `Path is not a directory: ${start.rel || '.'}`);
+  }
+  let globRe = null;
+  if (params?.glob !== undefined) {
+    if (typeof params.glob !== 'string' || params.glob.length === 0) {
+      throw new ToolError('invalid_params', 'glob must be a non-empty string.');
+    }
+    try {
+      globRe = globToRegex(params.glob);
+    } catch (e) {
+      throw new ToolError('invalid_params', `Invalid glob: ${e?.message ?? e}`);
+    }
+  }
+  const regex = params?.regex === true;
+  const caseSensitive = params?.case_sensitive === true;
+  return { query, start, globRe, glob: params?.glob ?? null, regex, caseSensitive };
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function fuzzyScore(query, candidate) {
+  const q = query.toLowerCase();
+  const c = candidate.toLowerCase();
+  if (q.length === 0) return 0;
+  const base = c.slice(c.lastIndexOf('/') + 1);
+  const subIdx = c.indexOf(q);
+  if (subIdx >= 0) {
+    const baseIdx = base.indexOf(q);
+    let score = 1000 - Math.min(subIdx, 200);
+    if (baseIdx >= 0) score += 300 - Math.min(baseIdx, 100);
+    if (subIdx === 0 || c[subIdx - 1] === '/') score += 120;
+    if (c.length === q.length) score += 250;
+    return score;
+  }
+  let qi = 0;
+  let score = 0;
+  let last = -2;
+  for (let i = 0; i < c.length && qi < q.length; i++) {
+    if (c[i] !== q[qi]) continue;
+    score += 10;
+    if (i === last + 1) score += 12;
+    const prev = i > 0 ? c[i - 1] : '/';
+    if (prev === '/' || prev === '_' || prev === '-' || prev === '.') score += 8;
+    if (c[i] === query[qi]) score += 2;
+    last = i;
+    qi += 1;
+  }
+  if (qi !== q.length) return null;
+  return score - Math.min(c.length, 400) * 0.05;
+}
+
+async function projectFilesFind(app, params) {
+  const { root } = requireProject(app);
+  const query = params?.query;
+  if (typeof query !== 'string' || query.trim().length === 0) {
+    throw new ToolError('invalid_params', 'query must be a non-empty string.');
+  }
+  if (query.length > 500) throw new ToolError('invalid_params', 'query must be at most 500 characters.');
+  const inputPath = params?.path ?? '';
+  if (typeof inputPath !== 'string') throw new ToolError('invalid_params', 'path must be a string.');
+  const start = resolveProjectPath(root, inputPath, { allowRoot: true, mustExist: true });
+  if (!GLib.file_test(start.path, GLib.FileTest.IS_DIR)) {
+    throw new ToolError('not_found', `Path is not a directory: ${start.rel || '.'}`);
+  }
+  let limit = 50;
+  if (params?.limit !== undefined) {
+    if (!Number.isInteger(params.limit) || params.limit < 1 || params.limit > 500) {
+      throw new ToolError('invalid_params', 'limit must be an integer between 1 and 500.');
+    }
+    limit = params.limit;
+  }
+  const entries = await collectProjectEntries(root, start.path, start.rel);
+  const scored = [];
+  for (const f of entries.files) {
+    const score = fuzzyScore(query, f.rel);
+    if (score !== null) scored.push({ path: f.rel, score: Math.round(score * 100) / 100 });
+  }
+  scored.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
+  return {
+    query,
+    path: start.rel,
+    scanned: entries.files.length,
+    walk_truncated: entries.truncated,
+    count: Math.min(scored.length, limit),
+    total_matches: scored.length,
+    truncated: scored.length > limit,
+    matches: scored.slice(0, limit),
+  };
+}
+
+async function projectSearch(app, params) {
+  const { root } = requireProject(app);
+  const opt = normalizeScanRequest(root, params);
+  let maxResults = 200;
+  if (params?.max_results !== undefined) {
+    if (!Number.isInteger(params.max_results) || params.max_results < 1 || params.max_results > 1000) {
+      throw new ToolError('invalid_params', 'max_results must be an integer between 1 and 1000.');
+    }
+    maxResults = params.max_results;
+  }
+  const source = opt.regex ? opt.query : escapeRegExp(opt.query);
+  let re;
+  try {
+    re = new RegExp(source, opt.caseSensitive ? 'g' : 'gi');
+  } catch (e) {
+    throw new ToolError('invalid_params', `Invalid regular expression: ${e?.message ?? e}`);
+  }
+  const entries = await collectProjectEntries(root, opt.start.path, opt.start.rel);
+  let truncated = entries.truncated;
+  let filesScanned = 0;
+  let filesSkipped = 0;
+  let total = 0;
+  const outFiles = [];
+  for (const f of entries.files) {
+    const localRel = localRelOf(opt.start.rel, f.rel);
+    if (opt.globRe && !opt.globRe.test(localRel)) continue;
+    const res = await loadTextAsync(f.abs, MAX_FILE_BYTES);
+    if (!res.ok) {
+      filesSkipped += 1;
+      continue;
+    }
+    filesScanned += 1;
+    const lines = res.text.split('\n');
+    const matches = [];
+    for (let li = 0; li < lines.length && !truncated; li++) {
+      let line = lines[li];
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      re.lastIndex = 0;
+      let m;
+      let guard = 0;
+      while ((m = re.exec(line)) !== null) {
+        const matchText = m[0] ?? '';
+        const idx = m.index;
+        const column = Array.from(line.slice(0, idx)).length + 1;
+        const endColumn = column + Array.from(matchText).length;
+        matches.push({
+          line: li + 1,
+          column,
+          end_column: endColumn,
+          text: line.length > 400 ? line.slice(0, 400) : line,
+          line_truncated: line.length > 400,
+        });
+        total += 1;
+        if (total >= maxResults) {
+          truncated = true;
+          break;
+        }
+        if (matchText.length === 0) {
+          re.lastIndex += 1;
+          if (re.lastIndex > line.length) break;
+        }
+        guard += 1;
+        if (guard > 2000) break;
+      }
+    }
+    if (matches.length > 0) outFiles.push({ path: f.rel, matches });
+    if (truncated) break;
+  }
+  return {
+    query: opt.query,
+    regex: opt.regex,
+    case_sensitive: opt.caseSensitive,
+    glob: opt.glob,
+    path: opt.start.rel,
+    files_scanned: filesScanned,
+    files_skipped: filesSkipped,
+    file_count: outFiles.length,
+    match_count: total,
+    truncated,
+    files: outFiles,
+  };
+}
+
+function kindName(kind) {
+  const idx = Number.isInteger(kind) ? kind : Number(kind ?? 0);
+  return SYMBOL_KINDS[idx] ?? String(idx);
+}
+
+function locationJson(loc, root) {
+  if (!loc) return null;
+  let path = null;
+  try {
+    const file = loc.get_file?.() ?? null;
+    const abs = file?.get_path?.() ?? null;
+    path = abs ? displayPath(root, abs) : null;
+  } catch {
+    path = null;
+  }
+  const line = loc.get_line?.() ?? -1;
+  const offset = loc.get_line_offset?.() ?? -1;
+  return {
+    path,
+    line: line >= 0 ? line + 1 : null,
+    column: offset >= 0 ? offset + 1 : null,
+  };
+}
+
+function symbolJson(sym, root) {
+  const name = sym?.get_name?.() ?? '';
+  const kind = sym?.get_kind?.() ?? 0;
+  let location = null;
+  let header = null;
+  try {
+    location = locationJson(sym?.get_location?.() ?? null, root);
+  } catch {
+    location = null;
+  }
+  try {
+    header = locationJson(sym?.get_header_location?.() ?? null, root);
+  } catch {
+    header = null;
+  }
+  return {
+    name,
+    kind: kindName(kind),
+    kind_id: kind,
+    flags: sym?.get_flags?.() ?? 0,
+    location,
+    header_location: header,
+  };
+}
+
+async function symbolTreeForBuffer(buf, file) {
+  const resolvers = asArrayLike(buf.get_symbol_resolvers?.() ?? null);
+  if (resolvers.length === 0) {
+    throw new ToolError('unsupported', 'No symbol resolver is available for this buffer.');
+  }
+  const contents = buf.dup_content?.() ?? null;
+  let lastError = null;
+  for (let i = resolvers.length - 1; i >= 0; i--) {
+    const resolver = resolvers[i];
+    if (!resolver) continue;
+    try {
+      const tree = await timeoutPromise(
+        new Promise((resolve, reject) => {
+          resolver.get_symbol_tree_async(file, contents, null, (_source, res) => {
+            try {
+              resolve(resolver.get_symbol_tree_finish(res));
+            } catch (e) {
+              reject(e);
+            }
+          });
+        }),
+        8000,
+        'symbol tree query'
+      );
+      if (tree) return { tree, resolverName: resolver.constructor?.name ?? 'resolver' };
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  const detail = lastError?.message ? `: ${lastError.message}` : '';
+  throw new ToolError('unsupported', `No symbol resolver could build a symbol tree${detail}`);
+}
+
+async function nodeLocation(node, root) {
+  try {
+    const loc = await timeoutPromise(
+      new Promise((resolve, reject) => {
+        node.get_location_async(null, (_source, res) => {
+          try {
+            resolve(node.get_location_finish(res));
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }),
+      2000,
+      'symbol location query'
+    );
+    return locationJson(loc, root);
+  } catch {
+    return null;
+  }
+}
+
+async function outlineForBuffer(buf, file, root, limit, flatOnly, queryFilter) {
+  const { tree, resolverName } = await symbolTreeForBuffer(buf, file);
+  const q = queryFilter ? queryFilter.toLowerCase() : null;
+  let totalNodes = 0;
+  let truncated = false;
+  const walk = async (parent, depth) => {
+    const out = [];
+    if (truncated || depth > 12) return out;
+    let n = 0;
+    try {
+      n = tree.get_n_children(parent);
+    } catch {
+      n = 0;
+    }
+    for (let i = 0; i < n; i++) {
+      if (totalNodes >= limit) {
+        truncated = true;
+        break;
+      }
+      let node = null;
+      try {
+        node = tree.get_nth_child(parent, i);
+      } catch {
+        node = null;
+      }
+      if (!node) continue;
+      totalNodes += 1;
+      const kind = node.get_kind?.() ?? 0;
+      const name = node.get_name?.() ?? '';
+      const include = !q || name.toLowerCase().includes(q);
+      if (flatOnly) {
+        if (include) {
+          const location = await nodeLocation(node, root);
+          out.push({
+            name,
+            kind: kindName(kind),
+            kind_id: kind,
+            flags: node.get_flags?.() ?? 0,
+            location,
+          });
+        }
+        if (depth < 12) {
+          const kids = await walk(node, depth + 1);
+          for (const k of kids) out.push(k);
+        }
+      } else if (include) {
+        const location = await nodeLocation(node, root);
+        const children = depth < 12 ? await walk(node, depth + 1) : [];
+        out.push({
+          name,
+          kind: kindName(kind),
+          kind_id: kind,
+          flags: node.get_flags?.() ?? 0,
+          location,
+          children,
+        });
+      } else {
+        const kids = await walk(node, depth + 1);
+        for (const k of kids) out.push(k);
+      }
+    }
+    return out;
+  };
+  const symbols = await walk(null, 0);
+  return { resolver: resolverName, symbol_count: totalNodes, truncated, symbols };
+}
+
+function iterAtPosition(buf, text, line, column) {
+  const lines = splitLinesInfo(text);
+  const res = sliceRange(text, lines, { line, column }, { line, column });
+  return buf.get_iter_at_offset(gtOffsetOf(text, res.startOffset));
+}
+
+async function symbolsGet(app, params) {
+  const { ctx, root } = requireProject(app);
+  const scope = params?.scope ?? 'file';
+  if (scope !== 'file' && scope !== 'project') {
+    throw new ToolError('invalid_params', "scope must be 'file' or 'project'.");
+  }
+  let limit = 500;
+  if (params?.limit !== undefined) {
+    if (!Number.isInteger(params.limit) || params.limit < 1 || params.limit > 5000) {
+      throw new ToolError('invalid_params', 'limit must be an integer between 1 and 5000.');
+    }
+    limit = params.limit;
+  }
+  const queryFilter = typeof params?.query === 'string' && params.query.length > 0 ? params.query : null;
+  const bm = Ide.BufferManager.from_context(ctx);
+  if (scope === 'file') {
+    const { buf, file, rel } = resolveOpenBuffer(app, params);
+    const snap = bufferSnapshotOf(app, root, buf);
+    if (snap.loading) throw new ToolError('builder_busy', `Buffer ${rel} is still loading.`);
+    if (snap.failed) throw new ToolError('command_failed', `Buffer ${rel} failed to load.`);
+    const outline = await outlineForBuffer(buf, file, root, limit, false, queryFilter);
+    return {
+      scope: 'file',
+      path: rel,
+      language: snap.language,
+      ...outline,
+    };
+  }
+  // Project scope: symbol trees for open project buffers (libide has no public
+  // project-wide symbol index API); full index gaps are documented in INTERFACE.
+  const buffers = [];
+  bm.foreach((buf) => {
+    try {
+      const file = buf.get_file?.() ?? null;
+      const abs = file?.get_path?.() ?? null;
+      if (!abs || !insideRoot(root, abs)) return;
+      buffers.push({ buf, file, path: displayPath(root, abs) });
+    } catch {
+      /* ignore */
+    }
+  });
+  buffers.sort((a, b) => a.path.localeCompare(b.path));
+  let remaining = limit;
+  let total = 0;
+  let truncated = false;
+  const filesOut = [];
+  for (const entry of buffers) {
+    if (remaining <= 0) {
+      truncated = true;
+      break;
+    }
+    try {
+      const outline = await outlineForBuffer(entry.buf, entry.file, root, remaining, true, queryFilter);
+      if (outline.symbols.length > 0) {
+        filesOut.push({
+          path: entry.path,
+          resolver: outline.resolver,
+          symbols: outline.symbols,
+        });
+        total += outline.symbols.length;
+        remaining -= outline.symbols.length;
+      }
+      if (outline.truncated) truncated = true;
+    } catch {
+      /* buffers without resolvers are skipped in project scope */
+    }
+  }
+  return {
+    scope: 'project',
+    open_buffers: buffers.length,
+    file_count: filesOut.length,
+    symbol_count: total,
+    truncated,
+    files: filesOut,
+    source: 'open_buffers',
+  };
+}
+
+async function symbolAt(app, params) {
+  const { root, buf, rel } = resolveOpenBuffer(app, params);
+  const snap = bufferSnapshotOf(app, root, buf);
+  if (snap.loading) throw new ToolError('builder_busy', `Buffer ${rel} is still loading.`);
+  if (snap.failed) throw new ToolError('command_failed', `Buffer ${rel} failed to load.`);
+  const line = params?.line;
+  const column = params?.column;
+  if (!Number.isInteger(line) || !Number.isInteger(column) || line < 1 || column < 1) {
+    throw new ToolError('invalid_params', 'line and column must be positive integers (1-based).');
+  }
+  const resolvers = asArrayLike(buf.get_symbol_resolvers?.() ?? null);
+  if (resolvers.length === 0) {
+    throw new ToolError('unsupported', `No symbol resolver is available for language ${snap.language ?? 'unknown'}.`);
+  }
+  const text = bufferText(buf);
+  const iter = iterAtPosition(buf, text, line, column);
+  let sym;
+  try {
+    sym = await timeoutPromise(
+      new Promise((resolve, reject) => {
+        buf.get_symbol_at_location_async(iter, null, (_source, res) => {
+          try {
+            resolve(buf.get_symbol_at_location_finish(res));
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }),
+      10000,
+      'symbol lookup'
+    );
+  } catch (e) {
+    const msg = String(e?.message ?? e);
+    if (/symbol resolver|not supported|Not supported/i.test(msg)) {
+      throw new ToolError('unsupported', `Symbol lookup is not available here: ${msg}`);
+    }
+    throw new ToolError('command_failed', `Symbol lookup failed: ${msg}`);
+  }
+  let symbol = null;
+  if (sym) {
+    const info = symbolJson(sym, root);
+    if (info.name && info.name.length > 0) symbol = info;
+  }
+  return {
+    path: rel,
+    language: snap.language,
+    line,
+    column,
+    has_symbol: symbol !== null,
+    symbol,
+  };
+}
+
+async function codeActionsList(app, params) {
+  const { root, buf, rel } = resolveOpenBuffer(app, params);
+  const snap = bufferSnapshotOf(app, root, buf);
+  if (snap.loading) throw new ToolError('builder_busy', `Buffer ${rel} is still loading.`);
+  if (snap.failed) throw new ToolError('command_failed', `Buffer ${rel} failed to load.`);
+  let provider = null;
+  try {
+    provider = buf.get_code_action_provider?.() ?? null;
+  } catch {
+    provider = null;
+  }
+  if (!provider) {
+    throw new ToolError('unsupported', `No code action provider registered for language ${snap.language ?? 'unknown'}.`);
+  }
+  let actionsRaw;
+  try {
+    actionsRaw = await timeoutPromise(
+      new Promise((resolve, reject) => {
+        buf.code_action_query_async(null, (_source, res) => {
+          try {
+            resolve(buf.code_action_query_finish(res));
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }),
+      15000,
+      'code action query'
+    );
+  } catch (e) {
+    const msg = String(e?.message ?? e);
+    if (/No code action provider/i.test(msg)) throw new ToolError('unsupported', msg);
+    throw new ToolError('command_failed', `Code action query failed: ${msg}`);
+  }
+  const actions = extractResultArray(actionsRaw).map((action, index) => {
+    let title = null;
+    try {
+      title = action?.get_title?.() ?? null;
+    } catch {
+      title = null;
+    }
+    return { index, title: title ?? `Action ${index + 1}` };
+  });
+  return {
+    path: rel,
+    language: snap.language,
+    change_count: snap.change_count,
+    content_hash: snap.content_hash,
+    count: actions.length,
+    actions,
+  };
+}
+
+async function codeActionApply(app, params) {
+  const { root, buf, rel } = resolveOpenBuffer(app, params);
+  const snap = bufferSnapshotOf(app, root, buf);
+  if (snap.loading) throw new ToolError('builder_busy', `Buffer ${rel} is still loading.`);
+  if (snap.failed) throw new ToolError('command_failed', `Buffer ${rel} failed to load.`);
+  if (snap.read_only) throw new ToolError('unsupported', `Buffer is read-only: ${rel}`);
+  checkBufferGuard(snap, params, 'conflict');
+  const listed = await codeActionsList(app, params);
+  let picked = null;
+  if (params?.action_index !== undefined) {
+    if (!Number.isInteger(params.action_index) || params.action_index < 0) {
+      throw new ToolError('invalid_params', 'action_index must be a non-negative integer.');
+    }
+    picked = listed.actions.find((a) => a.index === params.action_index) ?? null;
+    if (!picked) {
+      throw new ToolError('not_found', `No code action at index ${params.action_index}.`, {
+        count: listed.actions.length,
+      });
+    }
+  } else if (typeof params?.action_title === 'string' && params.action_title.length > 0) {
+    const matches = listed.actions.filter((a) => a.title === params.action_title);
+    if (matches.length === 0) {
+      throw new ToolError('not_found', `No code action titled ${JSON.stringify(params.action_title)}.`, {
+        titles: listed.actions.map((a) => a.title),
+      });
+    }
+    if (matches.length > 1) {
+      throw new ToolError('conflict', `Multiple code actions share the title ${JSON.stringify(params.action_title)}.`, {
+        indices: matches.map((a) => a.index),
+      });
+    }
+    picked = matches[0];
+  } else {
+    throw new ToolError('invalid_params', 'Provide action_index or action_title.');
+  }
+  if (typeof params?.expected_action_title === 'string' && params.expected_action_title !== picked.title) {
+    throw new ToolError('conflict', 'Code action title changed since preview.', {
+      expected: params.expected_action_title,
+      actual: picked.title,
+    });
+  }
+  // Re-query and pick the concrete action object in the same call.
+  let provider = null;
+  try {
+    provider = buf.get_code_action_provider?.() ?? null;
+  } catch {
+    provider = null;
+  }
+  if (!provider) throw new ToolError('unsupported', `No code action provider registered for language ${snap.language ?? 'unknown'}.`);
+  let actionsRaw;
+  try {
+    actionsRaw = await timeoutPromise(
+      new Promise((resolve, reject) => {
+        buf.code_action_query_async(null, (_source, res) => {
+          try {
+            resolve(buf.code_action_query_finish(res));
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }),
+      15000,
+      'code action query'
+    );
+  } catch (e) {
+    throw new ToolError('command_failed', `Code action query failed: ${e?.message ?? e}`);
+  }
+  const actions = extractResultArray(actionsRaw);
+  let action = null;
+  let title = null;
+  for (const candidate of actions) {
+    let candidateTitle = null;
+    try {
+      candidateTitle = candidate?.get_title?.() ?? null;
+    } catch {
+      candidateTitle = null;
+    }
+    if (candidateTitle === picked.title) {
+      action = candidate;
+      title = candidateTitle;
+      break;
+    }
+  }
+  if (!action) {
+    throw new ToolError('conflict', 'Selected code action is no longer available.');
+  }
+  try {
+    await timeoutPromise(
+      new Promise((resolve, reject) => {
+        action.execute_async(null, (_source, res) => {
+          try {
+            resolve(action.execute_finish(res));
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }),
+      30000,
+      'code action execute'
+    );
+  } catch (e) {
+    throw new ToolError('command_failed', `Code action failed: ${e?.message ?? e}`);
+  }
+  const after = bufferSnapshotOf(app, root, buf);
+  return {
+    applied: true,
+    path: rel,
+    action: { index: picked.index, title },
+    change_count: after.change_count,
+    content_hash: after.content_hash,
+    dirty: after.dirty,
+    changed_on_disk: after.changed_on_disk,
+    size: after.size,
+  };
+}
+
+function editRangeOf(edit, root, linesCache) {
+  const range = edit?.get_range?.() ?? null;
+  const begin = range?.get_begin?.() ?? null;
+  const end = range?.get_end?.() ?? null;
+  if (!begin || !end) throw new ToolError('unsupported', 'Rename provider returned an edit without a range.');
+  const fileObj = begin.get_file?.() ?? null;
+  const abs = fileObj?.get_path?.() ?? null;
+  if (!abs) throw new ToolError('unsupported', 'Rename edit targets a non-local file.');
+  const resolved = resolveProjectPath(root, abs, { mustExist: true });
+  const rel = resolved.rel;
+  let line = begin.get_line?.() ?? -1;
+  let column = begin.get_line_offset?.() ?? -1;
+  let endLine = end.get_line?.() ?? -1;
+  let endColumn = end.get_line_offset?.() ?? -1;
+  if (line < 0 || column < 0 || endLine < 0 || endColumn < 0) {
+    throw new ToolError('unsupported', 'Rename edit has no line/column range.');
+  }
+  // LSP providers encode UTF-16 code-unit columns with offset=-1; convert to
+  // Unicode code-point columns used by our edit slices.
+  const offsetKnown = (begin.get_offset?.() ?? -1) >= 0;
+  if (!offsetKnown) {
+    if (!linesCache.has(rel)) {
+      const disk = readTextFileFromDisk(root, resolved.path);
+      linesCache.set(rel, { text: disk.text, lines: disk.text.split('\n') });
+    }
+    const info = linesCache.get(rel);
+    const beginLineText = info.lines[line] ?? '';
+    column = Array.from(beginLineText.slice(0, column)).length;
+    const endLineText = info.lines[endLine] ?? '';
+    endColumn = Array.from(endLineText.slice(0, endColumn)).length;
+  }
+  return {
+    rel,
+    abs: resolved.path,
+    start: { line: line + 1, column: column + 1 },
+    end: { line: endLine + 1, column: endColumn + 1 },
+    new_text: edit.get_text?.() ?? '',
+  };
+}
+
+function applyNormalizedEdits(text, edits) {
+  const lines = splitLinesInfo(text);
+  const located = edits.map((e, index) => {
+    const res = sliceRange(text, lines, e.start, e.end);
+    return { start: res.startOffset, end: res.endOffset, newText: e.new_text, index };
+  });
+  located.sort((a, b) => a.start - b.start || a.index - b.index);
+  for (let i = 1; i < located.length; i++) {
+    const prev = located[i - 1];
+    const cur = located[i];
+    const zeroSame =
+      prev.start === prev.end && cur.start === cur.end && cur.start === prev.start;
+    if (cur.start < prev.end || zeroSame) {
+      throw new ToolError('unsupported', `Rename provider returned overlapping edits (${prev.index}, ${cur.index}).`);
+    }
+  }
+  let out = text;
+  for (let i = located.length - 1; i >= 0; i--) {
+    const e = located[i];
+    out = out.slice(0, e.start) + e.newText + out.slice(e.end);
+  }
+  return out;
+}
+
+async function renamePlan(app, params) {
+  const { root, buf, rel } = resolveOpenBuffer(app, params);
+  const snap = bufferSnapshotOf(app, root, buf);
+  if (snap.loading) throw new ToolError('builder_busy', `Buffer ${rel} is still loading.`);
+  if (snap.failed) throw new ToolError('command_failed', `Buffer ${rel} failed to load.`);
+  if (snap.read_only) throw new ToolError('unsupported', `Buffer is read-only: ${rel}`);
+  if (snap.dirty) {
+    throw new ToolError('conflict', `Buffer has unsaved changes: ${rel}. Save it before renaming.`);
+  }
+  if (snap.changed_on_disk) {
+    throw new ToolError('conflict', `File changed on disk since buffer was loaded: ${rel}`);
+  }
+  const newName = params?.new_name;
+  if (typeof newName !== 'string' || newName.length === 0 || newName.length > 200) {
+    throw new ToolError('invalid_params', 'new_name must be a non-empty string (max 200 chars).');
+  }
+  if (/\s/.test(newName)) throw new ToolError('invalid_params', 'new_name must not contain whitespace.');
+  const line = params?.line;
+  const column = params?.column;
+  if (!Number.isInteger(line) || !Number.isInteger(column) || line < 1 || column < 1) {
+    throw new ToolError('invalid_params', 'line and column must be positive integers (1-based).');
+  }
+  let provider = null;
+  try {
+    provider = buf.get_rename_provider?.() ?? null;
+  } catch {
+    provider = null;
+  }
+  if (!provider) {
+    throw new ToolError('unsupported', `No rename provider registered for language ${snap.language ?? 'unknown'}.`);
+  }
+  const text = bufferText(buf);
+  const iter = iterAtPosition(buf, text, line, column);
+  let location;
+  try {
+    location = buf.get_iter_location?.(iter) ?? null;
+  } catch {
+    location = null;
+  }
+  if (!location) {
+    const lines = splitLinesInfo(text);
+    const res = sliceRange(text, lines, { line, column }, { line, column });
+    const file = buf.get_file?.() ?? null;
+    if (!file) throw new ToolError('unsupported', 'Buffer has no file.');
+    location = Ide.Location.new_with_offset(
+      file,
+      line - 1,
+      column - 1,
+      gtOffsetOf(text, res.startOffset)
+    );
+  }
+  let raw;
+  try {
+    raw = await timeoutPromise(
+      new Promise((resolve, reject) => {
+        provider.rename_async(location, newName, null, (_source, res) => {
+          try {
+            resolve(provider.rename_finish(res));
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }),
+      20000,
+      'rename provider'
+    );
+  } catch (e) {
+    const msg = String(e?.message ?? e);
+    if (/clang-rename|No such file|not found|Failed to execute|could not execute/i.test(msg)) {
+      throw new ToolError('unsupported', `Rename provider is unavailable in this environment: ${msg}`);
+    }
+    throw new ToolError('command_failed', `Rename failed: ${msg}`);
+  }
+  const rawEdits = extractResultArray(raw);
+  if (rawEdits.length === 0) {
+    throw new ToolError('not_found', 'Rename provider returned no edits for this location.');
+  }
+  const linesCache = new Map();
+  const grouped = new Map();
+  for (const edit of rawEdits) {
+    if (!edit) continue;
+    const norm = editRangeOf(edit, root, linesCache);
+    if (!grouped.has(norm.rel)) {
+      grouped.set(norm.rel, { abs: norm.abs, rel: norm.rel, edits: [] });
+    }
+    grouped.get(norm.rel).edits.push({
+      start: norm.start,
+      end: norm.end,
+      new_text: norm.new_text,
+    });
+  }
+  const filesOut = [];
+  let totalTextBytes = 0;
+  for (const relPath of [...grouped.keys()].sort()) {
+    const entry = grouped.get(relPath);
+    let cache = linesCache.get(relPath);
+    if (!cache) {
+      const resolved = resolveProjectPath(root, entry.abs, { mustExist: true });
+      const disk = readTextFileFromDisk(root, resolved.path);
+      cache = { text: disk.text, lines: disk.text.split('\n') };
+      linesCache.set(relPath, cache);
+    }
+    const beforeText = cache.text;
+    const afterText = applyNormalizedEdits(beforeText, entry.edits);
+    totalTextBytes += afterText.length;
+    if (totalTextBytes > MAX_REFACTOR_TEXT_BYTES) {
+      throw new ToolError('unsupported', 'Rename result is too large to preview safely.');
+    }
+    filesOut.push({
+      path: relPath,
+      before_sha256: sha256Text(beforeText),
+      after_sha256: sha256Text(afterText),
+      edits: entry.edits,
+      after_text: afterText,
+    });
+  }
+  const editCount = filesOut.reduce((sum, f) => sum + f.edits.length, 0);
+  return {
+    path: rel,
+    language: snap.language,
+    line,
+    column,
+    new_name: newName,
+    edit_count: editCount,
+    files: filesOut,
+  };
+}
+
+async function reloadOpenBufferAfterWrite(wb, bm, job) {
+  const page = editorPageForBuffer(wb, job.buf);
+  if (page) {
+    await new Promise((resolve, reject) => {
+      page.discard_changes_async(null, (_source, res) => {
+        try {
+          page.discard_changes_finish(res);
+          resolve();
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+  } else {
+    await new Promise((resolve, reject) => {
+      bm.load_file_async(job.file, Ide.BufferOpenFlags.FORCE_RELOAD, null, null, (_source, res) => {
+        try {
+          bm.load_file_finish(res);
+          resolve();
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+  }
+  const fresh = requireContextBuffer(bm, job.file) ?? job.buf;
+  if (sha256Text(bufferText(fresh)) !== job.after_sha256) {
+    throw new Error('reloaded buffer does not match the written content');
+  }
+}
+
+async function writeWorkspaceFiles(app, root, files) {
+  const { wb, ctx } = requireProject(app);
+  const bm = Ide.BufferManager.from_context(ctx);
+  const jobs = [];
+  for (const f of files) {
+    const resolved = resolveMutationPath(root, f.path, { mustExist: true });
+    if (resolved.rel !== f.path) {
+      throw new ToolError('not_in_project', `Path is not canonical inside the project root: ${f.path}`);
+    }
+    if (!GLib.file_test(resolved.path, GLib.FileTest.IS_REGULAR)) {
+      throw new ToolError('unsupported', `Not a regular file: ${f.path}`);
+    }
+    const disk = readTextFileFromDisk(root, resolved.path);
+    if (sha256Text(disk.text) !== f.before_sha256) {
+      throw new ToolError('conflict', `File changed since preview: ${f.path}`);
+    }
+    if (typeof f.after_text !== 'string' || sha256Text(f.after_text) !== f.after_sha256) {
+      throw new ToolError('conflict', `Replacement preview mismatch for: ${f.path}`);
+    }
+    const file = Gio.File.new_for_path(resolved.path);
+    const buf = requireContextBuffer(bm, file);
+    if (buf) {
+      const snap = bufferSnapshotOf(app, root, buf);
+      if (snap.loading) throw new ToolError('builder_busy', `Buffer ${f.path} is still loading.`);
+      if (snap.failed) throw new ToolError('command_failed', `Buffer ${f.path} failed to load.`);
+      if (snap.read_only) throw new ToolError('unsupported', `Buffer is read-only: ${f.path}`);
+      if (snap.dirty) {
+        throw new ToolError('conflict', `Buffer has unsaved changes: ${f.path}. Save it before applying workspace edits.`);
+      }
+      if (bufferText(buf) !== disk.text) {
+        throw new ToolError('conflict', `Open buffer differs from disk: ${f.path}`);
+      }
+    }
+    jobs.push({
+      abs: resolved.path,
+      rel: resolved.rel,
+      file,
+      buf,
+      before_text: disk.text,
+      after_text: f.after_text,
+      after_sha256: f.after_sha256,
+    });
+  }
+  const written = [];
+  try {
+    for (const job of jobs) {
+      job.file.replace_contents(
+        new TextEncoder().encode(job.after_text),
+        null,
+        false,
+        Gio.FileCreateFlags.NONE,
+        null
+      );
+      written.push(job);
+    }
+  } catch (e) {
+    for (let i = written.length - 1; i >= 0; i--) {
+      try {
+        written[i].file.replace_contents(
+          new TextEncoder().encode(written[i].before_text),
+          null,
+          false,
+          Gio.FileCreateFlags.NONE,
+          null
+        );
+      } catch {
+        /* best-effort rollback */
+      }
+    }
+    throw new ToolError('command_failed', `Could not write workspace edits: ${e?.message ?? e}`);
+  }
+  for (const job of jobs) {
+    if (!job.buf) continue;
+    try {
+      await reloadOpenBufferAfterWrite(wb, bm, job);
+    } catch (e) {
+      throw new ToolError(
+        'command_failed',
+        `Files were written, but reloading ${job.rel} failed: ${e?.message ?? e}`
+      );
+    }
+  }
+  return {
+    files: jobs.map((j) => ({
+      path: j.rel,
+      sha256: j.after_sha256,
+      bytes: new TextEncoder().encode(j.after_text).length,
+    })),
+  };
+}
+
+function normalizeExpectedFiles(value) {
+  if (!Array.isArray(value)) throw new ToolError('invalid_params', 'expected_files must be an array.');
+  const out = [];
+  for (const entry of value) {
+    if (
+      !entry ||
+      typeof entry !== 'object' ||
+      typeof entry.path !== 'string' ||
+      typeof entry.before_sha256 !== 'string' ||
+      typeof entry.after_sha256 !== 'string'
+    ) {
+      throw new ToolError('invalid_params', 'expected_files entries require path, before_sha256 and after_sha256.');
+    }
+    out.push({
+      path: entry.path,
+      before_sha256: entry.before_sha256,
+      after_sha256: entry.after_sha256,
+    });
+  }
+  out.sort((a, b) => a.path.localeCompare(b.path));
+  return out;
+}
+
+function sameFileHashes(expected, actual) {
+  if (expected.length !== actual.length) return false;
+  for (let i = 0; i < expected.length; i++) {
+    const a = expected[i];
+    const b = actual[i];
+    if (
+      a.path !== b.path ||
+      a.before_sha256 !== b.before_sha256 ||
+      a.after_sha256 !== b.after_sha256
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function renameApply(app, params) {
+  const { root } = requireProject(app);
+  const expected = normalizeExpectedFiles(params?.expected_files);
+  const plan = await renamePlan(app, params);
+  const actual = plan.files
+    .map((f) => ({
+      path: f.path,
+      before_sha256: f.before_sha256,
+      after_sha256: f.after_sha256,
+    }))
+    .sort((a, b) => a.path.localeCompare(b.path));
+  if (!sameFileHashes(expected, actual)) {
+    throw new ToolError('conflict', 'Rename result changed since approval; nothing was written.');
+  }
+  if (plan.files.length === 0) {
+    throw new ToolError('not_found', 'Rename produced no file changes.');
+  }
+  const written = await writeWorkspaceFiles(app, root, plan.files);
+  return {
+    renamed: true,
+    path: plan.path,
+    line: plan.line,
+    column: plan.column,
+    new_name: plan.new_name,
+    edit_count: plan.edit_count,
+    files: written.files,
+  };
+}
+
+function countRegexMatches(re, text) {
+  re.lastIndex = 0;
+  let count = 0;
+  let m;
+  let guard = 0;
+  while ((m = re.exec(text)) !== null) {
+    count += 1;
+    if (m[0].length === 0) {
+      re.lastIndex += 1;
+      if (re.lastIndex > text.length) break;
+    }
+    guard += 1;
+    if (guard > 200000) break;
+  }
+  re.lastIndex = 0;
+  return count;
+}
+
+function replaceLiteralAll(text, query, replacement, caseSensitive) {
+  const hay = caseSensitive ? text : text.toLowerCase();
+  const needle = caseSensitive ? query : query.toLowerCase();
+  let out = '';
+  let pos = 0;
+  let count = 0;
+  while (needle.length > 0) {
+    const idx = hay.indexOf(needle, pos);
+    if (idx < 0) break;
+    out += text.slice(pos, idx) + replacement;
+    pos = idx + query.length;
+    count += 1;
+    if (count > 200000) break;
+  }
+  out += text.slice(pos);
+  return { text: out, count };
+}
+
+async function projectReplacePlan(app, params) {
+  const { root } = requireProject(app);
+  const opt = normalizeScanRequest(root, params);
+  const replacement = params?.replacement;
+  if (typeof replacement !== 'string') {
+    throw new ToolError('invalid_params', 'replacement must be a string.');
+  }
+  let maxReplacements = 1000;
+  if (params?.max_replacements !== undefined) {
+    if (
+      !Number.isInteger(params.max_replacements) ||
+      params.max_replacements < 1 ||
+      params.max_replacements > 5000
+    ) {
+      throw new ToolError('invalid_params', 'max_replacements must be an integer between 1 and 5000.');
+    }
+    maxReplacements = params.max_replacements;
+  }
+  const source = opt.regex ? opt.query : escapeRegExp(opt.query);
+  let re;
+  try {
+    re = new RegExp(source, opt.caseSensitive ? 'g' : 'gi');
+  } catch (e) {
+    throw new ToolError('invalid_params', `Invalid regular expression: ${e?.message ?? e}`);
+  }
+  const entries = await collectProjectEntries(root, opt.start.path, opt.start.rel);
+  let filesScanned = 0;
+  let filesSkipped = 0;
+  let total = 0;
+  let totalTextBytes = 0;
+  const filesOut = [];
+  for (const f of entries.files) {
+    const localRel = localRelOf(opt.start.rel, f.rel);
+    if (opt.globRe && !opt.globRe.test(localRel)) continue;
+    const res = await loadTextAsync(f.abs, MAX_FILE_BYTES);
+    if (!res.ok) {
+      filesSkipped += 1;
+      continue;
+    }
+    filesScanned += 1;
+    let afterText;
+    let count;
+    if (opt.regex) {
+      count = countRegexMatches(re, res.text);
+      if (count === 0) continue;
+      re.lastIndex = 0;
+      afterText = res.text.replace(re, replacement);
+    } else {
+      const replaced = replaceLiteralAll(res.text, opt.query, replacement, opt.caseSensitive);
+      count = replaced.count;
+      if (count === 0) continue;
+      afterText = replaced.text;
+    }
+    total += count;
+    if (total > maxReplacements) {
+      throw new ToolError(
+        'invalid_params',
+        `Replacement would change more than max_replacements (${maxReplacements}) matches; narrow the scope.`
+      );
+    }
+    totalTextBytes += afterText.length;
+    if (totalTextBytes > MAX_REFACTOR_TEXT_BYTES) {
+      throw new ToolError('unsupported', 'Replacement result is too large to preview safely.');
+    }
+    filesOut.push({
+      path: f.rel,
+      before_sha256: sha256Text(res.text),
+      after_sha256: sha256Text(afterText),
+      replacements: count,
+      after_text: afterText,
+    });
+  }
+  return {
+    query: opt.query,
+    replacement,
+    regex: opt.regex,
+    case_sensitive: opt.caseSensitive,
+    glob: opt.glob,
+    path: opt.start.rel,
+    files_scanned: filesScanned,
+    files_skipped: filesSkipped,
+    replacement_count: total,
+    file_count: filesOut.length,
+    truncated: entries.truncated,
+    files: filesOut,
+  };
+}
+
+async function projectReplaceApply(app, params) {
+  const { root } = requireProject(app);
+  const expected = normalizeExpectedFiles(params?.expected_files);
+  const plan = await projectReplacePlan(app, params);
+  const actual = plan.files
+    .map((f) => ({
+      path: f.path,
+      before_sha256: f.before_sha256,
+      after_sha256: f.after_sha256,
+    }))
+    .sort((a, b) => a.path.localeCompare(b.path));
+  if (!sameFileHashes(expected, actual)) {
+    throw new ToolError('conflict', 'Project replacement changed since approval; nothing was written.');
+  }
+  if (plan.files.length === 0) {
+    throw new ToolError('not_found', 'No replacements to apply.');
+  }
+  const written = await writeWorkspaceFiles(app, root, plan.files);
+  return {
+    applied: true,
+    replacement_count: plan.replacement_count,
+    files: written.files,
+  };
+}
+
 const HANDLERS = {
+  FilesFind: (app, params) => projectFilesFind(app, params),
+  ProjectSearch: (app, params) => projectSearch(app, params),
+  SymbolsGet: (app, params) => symbolsGet(app, params),
+  SymbolAt: (app, params) => symbolAt(app, params),
+  CodeActionsList: (app, params) => codeActionsList(app, params),
+  CodeActionApply: (app, params) => codeActionApply(app, params),
+  RenamePlan: (app, params) => renamePlan(app, params),
+  RenameApply: (app, params) => renameApply(app, params),
+  ProjectReplacePlan: (app, params) => projectReplacePlan(app, params),
+  ProjectReplaceApply: (app, params) => projectReplaceApply(app, params),
   Ping: () => ({ pong: true, plugin_version: PLUGIN_VERSION, protocol: PROTOCOL_VERSION }),
   Status: (app) => status(app),
   OpenProject: (app, params) => openProject(app, params),
