@@ -2,10 +2,10 @@
 
 ```
 STATE
-milestone:      M0 — feasibility spike (not started)   updated: 2026-12-23   by: kickoff
-done:           trailhead pack drafted (6 files)
-in flight:      M0.1 — minimal Builder plugin via local Flatpak extension + D-Bus ping
-next:           find extension build/install path; scaffold ping plugin
+milestone:      M0 — feasibility spike (in progress)   updated: 2026-12-23   by: M0.1 done
+done:           M0.1 ping plugin loads in Builder 50; D-Bus Ping works; pack approved
+in flight:      M0.2 — TypeScript MCP server with builder_status over the bridge
+next:           scaffold mcp-server, verify D-Bus client on Node 26, test with MCP client
 blocked by:     none
 ```
 
@@ -15,7 +15,7 @@ Goal: an AI agent (OpenCode first) controls a live GNOME Builder 50.0 Flatpak th
 ## Milestones
 | Milestone | Scope (R/C IDs) | Exit criteria | Status |
 | --- | --- | --- | --- |
-| M0 Feasibility spike | D1–D5, R1 skeleton | Plugin loads in installed Builder 50 via local extension; D-Bus ping works; TS MCP `builder_status` answers through OpenCode or MCP Inspector; libide capability audit for R1–R11 recorded; C15 baseline recorded. | todo |
+| M0 Feasibility spike | D1–D5, R1 skeleton | Plugin loads in installed Builder 50 from the user plugin dir; D-Bus ping works; TS MCP `builder_status` answers through OpenCode or MCP Inspector; libide capability audit for R1–R11 recorded; C15 baseline recorded. | in progress: M0.1 done |
 | M1 Read-only core | R1, R2, R3, R5 | Agent can open a project, inspect workbench, read files/buffers and diagnostics with no confirmations; read-side C6, C14 pass. | todo |
 | M2 Safe editing | R4, R12 | C1–C7 pass: previews, two-step apply, conflicts, undo; client mode works opt-in. | todo |
 | M3 Build, run, terminal | R7, R8 | Jobs read via cursors; C12 holds; mutation checks pass. | todo |
@@ -31,13 +31,14 @@ Planned (confirm in M0): `plugin/`, `mcp-server/`, `shared/`, `scripts/`.
 | ID | Decision | By / date |
 | --- | --- | --- |
 | K1 | First-version scope is full IDE control: editor, build/run, terminal, search/LSP, Git, debugger, settings. | user, 2026-12-23 |
-| K2 | Architecture: Builder plugin (Flatpak extension) + host TS MCP server; no fork. | user, 2026-12-23 |
+| K2 | Architecture: Builder plugin (GJS profile loaded from user plugin dir) + host TS MCP server; no fork. | user, 2026-12-23; install path refined in M0.1 |
 | K3 | Target: installed Flatpak Builder 50.0 on this machine. | user, 2026-12-23 |
 | K4 | Host server in TypeScript, stdio transport, OpenCode first. | user, 2026-12-23 |
 | K5 | Reads/navigation free; writes/commands confirmed. Configurable: server-enforced two-step default or client-side approval. | user, 2026-12-23 |
 | K6 | Personal tool first; no distribution/upstream packaging in v1. | user, 2026-12-23 |
-| K7 | Internal bridge over session D-Bus; no extra Flatpak permissions planned. | technical, from verified metadata |
+| K7 | Internal bridge over session D-Bus; no extra Flatpak permissions needed. Verified in M0.1: sandbox owns `org.gnome.Builder.Mcp`. | technical, verified 2026-12-23 |
 | K8 | Milestones M0–M6 and one-slice-first order. | approved by user, 2026-12-23 |
+| K9 | Install plugin from user plugin dir `~/.var/app/org.gnome.Builder/data/gnome-builder/plugins/builder-mcp` (host); Flatpak extension not needed. | verified 2026-12-23 (D5 resolved) |
 
 ## Verification log
 | Date | Check | Result |
@@ -45,14 +46,16 @@ Planned (confirm in M0): `plugin/`, `mcp-server/`, `shared/`, `scripts/`.
 | 2026-12-23 | `flatpak info org.gnome.Builder` | 50.0 stable; runtime `org.gnome.Sdk/x86_64/50`. |
 | 2026-12-23 | Flatpak metadata | Extension point `org.gnome.Builder.Plugin`; `merge-dirs=lib/gnome-builder/plugins`; session-bus allowed. |
 | 2026-12-23 | libpeas/typelib/header probe | GJS loader only; `Ide-50.typelib`; headers present; 2762 exported `ide_*` symbols; SDK 50 lacks `gnome-builder-50.0.pc`. |
-| 2026-12-23 | `gnome-builder --help` | Flags including `-p/--project`, `--preferences`, `-g`, `-e`. |
-| M0 | Extension load, ping, MCP handshake, capability audit, baseline | pending |
+| 2026-12-23 | Builder 50 source (`ide-application-plugins.c`) | Plugin search path includes user data dir `gnome-builder/plugins` in Flatpak; GJS loader enabled when typelibs load; `X-Builder-ABI=50`; plugin enabled default `true`. |
+| 2026-12-23 | M0.1 plugin install + Builder launch | GJS plugin loaded from `~/.var/app/org.gnome.Builder/data/gnome-builder/plugins/builder-mcp` (symlink to repo `plugin/`); log: `Loaded plugin "builder-mcp"`, `[builder-mcp] loaded plugin 0.0.1`, `exported /org/gnome/Builder/Mcp`. |
+| 2026-12-23 | M0.1 D-Bus ping | `gdbus call ... Mcp1.Call Ping '{}'` → `{"ok":true,"result":{"pong":true,"plugin_version":"0.0.1","protocol":1}}`; unknown method → `{"ok":false,"error":{"code":"unsupported",...}}`. |
+| M0 | M0.2 MCP handshake + `builder_status`, capability audit, baseline | in progress |
 
 ## Assumptions (confirm by / milestone)
 | Assumption | Confirm by |
 | --- | --- |
 | A1 OpenCode is the first MCP client and can launch local stdio servers. | M0 |
-| A2 A local Flatpak extension adds a Builder plugin without changing app permissions or forking. | M0 |
+| A2 Builder loads a GJS plugin from the user plugin directory without forking or adding permissions. **Verified 2026-12-23 (M0.1).** | done |
 | A3 Node 26 runs the TypeScript MCP SDK and a D-Bus client on this machine. | M0 |
 | A4 libide public APIs cover terminal and debugger control; otherwise gaps are reported before any fallback. | M0 |
 | A5 Builder CLI/D-Bus opens a project in the running instance. | M0/M1 |
@@ -65,7 +68,7 @@ Planned (confirm in M0): `plugin/`, `mcp-server/`, `shared/`, `scripts/`.
 - Session bus is same-user accessible; the approval gate is not a defense against hostile local processes.
 
 ## Build / run / review
-To be filled in M0: extension build, install, Builder restart/reload, server launch, OpenCode config.
+Plugin dev: repo `plugin/` symlinked to `~/.var/app/org.gnome.Builder/data/gnome-builder/plugins/builder-mcp`; restart Builder to reload. Full install/launch steps filled in M0.2/M6.
 
 ## Measurements
 None yet. M0 records baseline latency for `builder_status`, `buffer_read` (small file), `buffer_apply_edits`, `diagnostics_get`.

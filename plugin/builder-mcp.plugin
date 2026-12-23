@@ -1,0 +1,9 @@
+[Plugin]
+Name=Builder MCP Bridge
+Description=Local MCP control bridge for GNOME Builder
+Authors=Amr
+Copyright=Copyright 2026
+Loader=gjs
+Module=builder-mcp
+X-Builder-ABI=50
+X-Category=other

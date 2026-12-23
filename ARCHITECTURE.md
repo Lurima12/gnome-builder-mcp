@@ -11,8 +11,9 @@
 | SDK dev files | `gnome-builder-50.0.pc` exists only in the app bundle (`prefix=/app`), not found in `org.gnome.Sdk/x86_64/50`. |
 | CLI | `gnome-builder --help` supports `-p/--project`, `--clone`, `-e`, `-g`, `--preferences`, `--index`. |
 | Session bus | D-Bus name `org.gnome.Builder` is activatable on the session bus. |
+| User plugins (verified M0.1) | Builder 50 source adds `$XDG_DATA_HOME/gnome-builder/plugins` (= `~/.var/app/org.gnome.Builder/data/gnome-builder/plugins` on host) to the Peas search path; a GJS plugin there loaded successfully and owned `org.gnome.Builder.Mcp` from inside the sandbox. |
 
-Unverified until M0: exact Flatpak extension manifest/ref; whether Builder loads an external plugin from the extension dir; whether the sandbox may own the bus name `org.gnome.Builder.Mcp`; GJS introspection coverage of all target APIs; C plugin symbol resolution; Node D-Bus library compatibility; libide coverage for terminal/debugger/settings.
+Unverified until later in M0: GJS introspection coverage of all target APIs; Node D-Bus library compatibility; libide coverage for terminal/debugger/settings. Resolved in M0.1: plugin install path = user plugin dir (no Flatpak extension needed) and sandbox ownership of `org.gnome.Builder.Mcp` works.
 
 ## Scope
 In: live control of the installed Flatpak Builder 50 by one local AI client over stdio MCP; tool groups R1–R12; local install scripts.
@@ -21,10 +22,10 @@ Out: public distribution/upstreaming, other editors, remote/HTTP transport, non-
 ## Components
 | Component | Location | Role |
 | --- | --- | --- |
-| Builder plugin | `plugin/` → Flatpak extension `org.gnome.Builder.Plugin`, merged into `lib/gnome-builder/plugins/` | Loads inside Builder; owns session D-Bus object `org.gnome.Builder.Mcp` at `/org/gnome/Builder/Mcp`; executes libide calls on the GTK main thread; keeps the job registry and output ring buffers for build, run and terminal. |
+| Builder plugin | `plugin/` (GJS `Ide.ApplicationAddin`, installed in Builder's user plugin dir `$XDG_DATA_HOME/gnome-builder/plugins/builder-mcp/`) | Loads inside Builder; owns session D-Bus object `org.gnome.Builder.Mcp` at `/org/gnome/Builder/Mcp`; executes libide calls on the GTK main thread; keeps the job registry and output ring buffers for build, run and terminal. |
 | Host MCP server | `mcp-server/` (TypeScript, Node) | Speaks MCP over stdio to OpenCode; validates params; classifies tools; runs the approval/policy engine; calls the bridge over session D-Bus; maps errors; logs to stderr. |
 | Shared protocol | `shared/` | Internal method names, params/result JSON schemas, error codes and the tool registry (`read`/`nav`/`mutate`): one source for both sides. |
-| Scripts | `scripts/` | Build/install/uninstall the Flatpak extension, dev loop, smoke checks. |
+| Scripts | `scripts/` | Install/uninstall plugin into Builder's user plugin dir, dev loop, smoke checks. |
 
 No binary assets or credentials.
 
@@ -49,10 +50,10 @@ No binary assets or credentials.
 - Switching projects invalidates pending actions tied to the previous project.
 
 ## Packaging & install
-- The plugin ships as a local Flatpak built for extension point `org.gnome.Builder.Plugin` of `org.gnome.Builder/x86_64/stable`, containing `lib/gnome-builder/plugins/builder-mcp/` (verify manifest and ref in M0; scripts live in `scripts/`).
-- No new Flatpak permissions are planned. If M0 shows one is needed (e.g. a filesystem path), stop and ask before changing app overrides.
+- Install path (verified M0.1): Builder scans `$XDG_DATA_HOME/gnome-builder/plugins` in Flatpak, i.e. host `~/.var/app/org.gnome.Builder/data/gnome-builder/plugins/`. The repo `plugin/` dir is symlinked (dev) or copied (install) there; `.plugin` has `Loader=gjs`, `X-Builder-ABI=50`. No Flatpak extension or permission change is needed. The declared extension point `org.gnome.Builder.Plugin` remains an unused alternative.
+- No new Flatpak permissions are planned. If a later stage needs one, stop and ask before changing app overrides.
 - The MCP server runs on the host (Node 26 installed) and never runs inside the Builder sandbox.
-- Builder updates to 51+ require rebuilding the extension (ABI pinned to 50).
+- Builder updates to 51+ require updating the plugin ABI and retesting (ABI pinned to 50).
 
 ## Security model
 - Trust boundary is the OS user/session: any same-user process can call the D-Bus object. The approval layer protects against unintended AI actions, not a hostile local user.
@@ -66,18 +67,18 @@ No binary assets or credentials.
 
 ## Suggested organization (confirm in M0)
 ```
-plugin/      extension metadata, JS or C bridge, job manager
+plugin/      .plugin metadata, GJS bridge, job manager
 mcp-server/  src/{tools,bridge,approval,config}/, test/
 shared/      protocol schemas, tool-classification registry
-scripts/     build-extension, install, uninstall, smoke
+scripts/     install, uninstall, smoke
 ```
 License for personal use is not chosen yet; review before sharing (Builder is GPL-3.0-or-later with mixed LGPL/MIT components).
 
 ## Open decisions (decide in M0, record in PROGRESS)
 | ID | Decision | Trade-off | Default |
 | --- | --- | --- | --- |
-| D1 | Plugin runtime | GJS: loader shipped, `Ide-50` typelib available, no compile vs C: full headers and public APIs, unresolved symbols resolved from executable, SDK lacks builder dev files (vendor headers/pkgconfig). | GJS if capability audit shows full coverage; otherwise C. |
+| D1 | Plugin runtime | GJS: loader ships, `Ide-50` typelib available, no compile; proven for ping in M0.1. C: full headers/API if introspection gaps appear, SDK lacks builder dev files (vendor headers/pkgconfig). | GJS; switch to C only if the capability audit finds blocking introspection gaps. |
 | D2 | Node D-Bus client | `dbus-next` vs spawning `gdbus` per call; check Node 26 compatibility and signal support. | `dbus-next`; fallback `gdbus`. |
 | D3 | Terminal backend | libide terminal/VTE access vs plugin-owned PTY shown in Builder if the API is insufficient. | Prefer libide terminal; fallback needs approval. |
 | D4 | Debugger depth | Public `IdeDebugManager`/debugger surface vs gaps. | Expose what libide supports; gdb/MI fallback needs approval. |
-| D5 | Extension install recipe | Exact local Flatpak extension manifest/ref, Builder reload behavior, and ownership of `org.gnome.Builder.Mcp` from inside the sandbox. | Prove with a ping plugin in M0. |
+| D5 | ~~Install recipe~~ | Resolved M0.1: user plugin dir + GJS loader works; remove/re-add symlink or restart Builder to reload. | done |

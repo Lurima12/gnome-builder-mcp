@@ -42,7 +42,7 @@ A change that breaks a higher rank is not made silently: report the conflict wit
 2. Update `PROGRESS.md` (STATE block, verification log) and `CHANGELOG.md`.
 3. One commit in Conventional Commits. Unverified work is committed as `wip(scope): ...`, never as finished.
 
-Before a long or risky operation (rebuilding the extension, changing Builder state), write the STATE `in flight:` line first.
+Before a long or risky operation (changing Builder state, reinstalling the plugin), write the STATE `in flight:` line first.
 
 ## Change control
 - New wish → `CR-n` with cost and affected R/C IDs; get explicit yes; log it; then build.

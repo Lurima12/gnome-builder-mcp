@@ -18,7 +18,7 @@ A stage is finished only when its checks pass and the evidence is in `PROGRESS.m
 
 ## Compatibility & install checks
 - **C9 Builder load:** the plugin loads in the installed `org.gnome.Builder` 50.0 Flatpak with `X-Builder-ABI=50`; `builder_status` confirms protocol and plugin versions.
-- **C10 Packaging:** install script is idempotent; uninstall removes the extension; rebuilding after a plugin change works with documented commands.
+- **C10 Packaging:** install script is idempotent (copies plugin into Builder's user plugin dir); uninstall removes it; reloading after a plugin change works with documented commands.
 - **C11 Clean failures:** Builder closed, plugin missing, wrong ABI or D-Bus timeout each produce the documented error code, and the server recovers on the next call without a restart.
 
 ## Reliability & responsiveness
