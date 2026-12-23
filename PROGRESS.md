@@ -4,9 +4,9 @@
 STATE
 milestone:      M0 — feasibility spike (not started)   updated: 2026-12-23   by: kickoff
 done:           trailhead pack drafted (6 files)
-in flight:      none
-next:           M0.1 — prove a minimal Builder plugin loads via local Flatpak extension and answers a D-Bus ping
-blocked by:     approval of this pack
+in flight:      M0.1 — minimal Builder plugin via local Flatpak extension + D-Bus ping
+next:           find extension build/install path; scaffold ping plugin
+blocked by:     none
 ```
 
 ## Summary
@@ -37,7 +37,7 @@ Planned (confirm in M0): `plugin/`, `mcp-server/`, `shared/`, `scripts/`.
 | K5 | Reads/navigation free; writes/commands confirmed. Configurable: server-enforced two-step default or client-side approval. | user, 2026-12-23 |
 | K6 | Personal tool first; no distribution/upstream packaging in v1. | user, 2026-12-23 |
 | K7 | Internal bridge over session D-Bus; no extra Flatpak permissions planned. | technical, from verified metadata |
-| K8 | Milestones M0–M6 and one-slice-first order. | proposed, awaiting approval |
+| K8 | Milestones M0–M6 and one-slice-first order. | approved by user, 2026-12-23 |
 
 ## Verification log
 | Date | Check | Result |
