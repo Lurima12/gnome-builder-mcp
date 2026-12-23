@@ -2,10 +2,10 @@
 
 ```
 STATE
-milestone:      M0 done → M1 read-only core (not started)   updated: 2026-12-23   by: M0.3 done
-done:           M0 feasibility spike: plugin loads + D-Bus ping; TS MCP builder_status (Inspector CLI + SDK client); capability audit; C15 baseline
+milestone:      M1 read-only core (done)   updated: 2026-12-23   by: M1.1 complete
+done:           M0 spike (plugin ping, builder_status, capability audit, C15 baseline); M1 read/nav core: 10 MCP tools + plugin bridge methods for R1/R2/R3/R5, mock-bridge tests, live smoke, benchmark
 in flight:      none
-next:           M1.1 — shared tool registry + bridge methods for R1/R2 (builder_status enrichment, project_info, project_files, workbench_state)
+next:           M2 safe editing (R4, R12): approval engine, mutable buffer ops with previews, two-step apply, conflict binding
 blocked by:     none
 ```
 
@@ -16,16 +16,15 @@ Goal: an AI agent (OpenCode first) controls a live GNOME Builder 50.0 Flatpak th
 | Milestone | Scope (R/C IDs) | Exit criteria | Status |
 | --- | --- | --- | --- |
 | M0 Feasibility spike | D1–D5, R1 skeleton | Plugin loads in installed Builder 50 from the user plugin dir; D-Bus ping works; TS MCP `builder_status` answers through OpenCode or MCP Inspector; libide capability audit for R1–R11 recorded; C15 baseline recorded. | **done** 2026-12-23 |
-| M1 Read-only core | R1, R2, R3, R5 | Agent can open a project, inspect workbench, read files/buffers and diagnostics with no confirmations; read-side C6, C14 pass. | next |
-| M2 Safe editing | R4, R12 | C1–C7 pass: previews, two-step apply, conflicts, undo; client mode works opt-in. | todo |
+| M1 Read-only core | R1, R2, R3, R5 | Agent can open a project, inspect workbench, read files/buffers and diagnostics with no confirmations; read-side C6, C14 pass. | **done** 2026-12-23 |
+| M2 Safe editing | R4, R12 | C1–C7 pass: previews, two-step apply, conflicts, undo; client mode works opt-in. | next |
 | M3 Build, run, terminal | R7, R8 | Jobs read via cursors; C12 holds; mutation checks pass. | todo |
 | M4 Search & code intelligence | R6 | Read tools plus gated action/rename/replace; gaps recorded. | todo |
 | M5 VCS, debugger, settings | R9, R10, R11 | Git state/actions work; debugger/settings coverage per audit; approved gaps listed. | todo |
 | M6 Hardening & personal v0.1.0 | all R/C | Full OpenCode demo (open → inspect → edit/save → build → test → terminal → commit); install/uninstall scripts; README; all C checks. | todo |
 
 ## File map
-Existing: `AGENTS.md`, `INTERFACE.md`, `ARCHITECTURE.md`, `CRITERIA.md`, `PROGRESS.md`, `CHANGELOG.md`.
-Planned (confirm in M0): `plugin/`, `mcp-server/`, `shared/`, `scripts/`.
+Existing: `AGENTS.md`, `INTERFACE.md`, `ARCHITECTURE.md`, `CRITERIA.md`, `PROGRESS.md`, `CHANGELOG.md`; `plugin/` (GJS addin + bridge); `mcp-server/` (`src/`, `test/`, `scripts/`). `shared/` not used: registry lives at `mcp-server/src/registry.ts`. `scripts/` (install/uninstall) planned M6.
 
 ## Key decisions
 | ID | Decision | By / date |
@@ -56,6 +55,12 @@ Planned (confirm in M0): `plugin/`, `mcp-server/`, `shared/`, `scripts/`.
 | 2026-12-23 | M0.2 failure path | Dead D-Bus socket → `connected:false`, `code:not_connected` after 2 s connect timeout; server recovers (no restart). Discovered: MCP client strips `DBUS_SESSION_BUS_ADDRESS`; server now falls back to `$XDG_RUNTIME_DIR/bus`. |
 | 2026-12-23 | M0.3 capability audit (Builder 50.0 source + installed headers) | Every R group has public libide entry points except noted gaps: R6 search results are opaque and LSP clients are plugin-owned (project search/symbols may be plugin-side); R9 stage/commit/diff/log not in IdeVcs → use `git` in project root; R10 session start via debugger run tool to confirm in M5. Table in `ARCHITECTURE.md`. |
 | 2026-12-23 | M0.3 C15 baseline (`mcp-server/scripts/bench-status.mjs`, 40 calls, 35 warm) | `builder_status`: run 1 median 5.6 ms / p95 8.5 ms / max 9.9 ms; run 2 median 4.6 ms / p95 7.2 ms / max 8.7 ms. |
+| 2026-12-23 | M1.1 plugin bridge methods (live Builder 50) | `Status`, `ProjectInfo`, `ProjectFiles`, `WorkbenchState`, `FileOpen`, `WorkbenchFocus`, `BufferList`, `BufferRead`, `DiagnosticsGet` respond over D-Bus; path escape (`../`, absolute outside root, symlink) returns `not_in_project`; missing → `not_found`; bad glob depth/range → `invalid_params`/`invalid_range`; unknown method → `unsupported`. |
+| 2026-12-23 | M1.1 crash isolation (`buffer_read` ×40) | First run killed Builder after ~14 calls (`Releasing IdeBuffer`). Root cause in libide 50: `ide_buffer_manager_find_buffer` is annotated transfer-full but returns a borrowed pointer, so GJS unrefs open buffers. Plugin now finds buffers via `ide_buffer_manager_foreach` + path match; 40× status + 40× `buffer_read` + 40× `diagnostics_get` completed with Builder alive. |
+| 2026-12-23 | M1.1 typecheck + unit tests | `npm run typecheck` clean; `npm test` 18 pass: config 4, registry 4 (matches INTERFACE.md tables incl. M1 slice = 10 tools), tools 10 (stdio in-memory client, mock bridge: status connected/disconnected, open_project running/start-poll/failure, param forwarding, error mapping, annotations). |
+| 2026-12-23 | M1.1 live smoke (`scripts/smoke-reads.mjs PROGRESS.md`) | `tools/list` 10; connected true; project `gnome-builder-mcp`; `project_files` 6 md files at depth 1; `file_open` opens + `workbench_focus` true; `buffer_list` 1; `buffer_read` source `buffer` `"# PROG"`, disk fallback `AGENTS.md` source `disk` `"# AGAN"`; `diagnostics_get` file count 0, all open buffers count 0; escapes return `not_in_project`. |
+| 2026-12-23 | M1.1 live start (`scripts/smoke-open-project.mjs`, Builder closed) | `builder_open_project` returned `opened:true`, `already_open:true`, `started_builder:true` in 2144 ms; subsequent direct `Status` reachable. |
+| 2026-12-23 | M1.1 read benchmark (`scripts/bench-reads.mjs 40 PROGRESS.md`, 35 warm each) | `builder_status` median 2.6 / p95 4.8 / max 6.5 ms; `buffer_read` median 3.4 / p95 5.9 / max 7.6 ms; `diagnostics_get` median 2.7 / p95 4.4 / max 5.7 ms. All within M1 targets. |
 
 ## Assumptions (confirm by / milestone)
 | Assumption | Confirm by |
@@ -64,24 +69,28 @@ Planned (confirm in M0): `plugin/`, `mcp-server/`, `shared/`, `scripts/`.
 | A2 Builder loads a GJS plugin from the user plugin directory without forking or adding permissions. **Verified 2026-12-23 (M0.1).** | done |
 | A3 Node 26 runs the TypeScript MCP SDK and a D-Bus client on this machine. **Verified 2026-12-23 (M0.2).** | done |
 | A4 libide public APIs cover terminal and debugger control; otherwise gaps are reported before any fallback. Partly verified 2026-12-23: APIs exist (D3/D4); runtime use confirmed M3/M5. | in progress |
-| A5 Builder CLI/D-Bus opens a project in the running instance. | M0/M1 |
+| A5 Builder CLI/D-Bus opens a project in the running instance. **Verified 2026-12-23 (M1.1): `OpenProject` in running instance; server launches Flatpak `--project` when closed and polls `Ping`.** | done |
 | A6 Personal use only; a license for future sharing is chosen later. | M6 |
 
 ## Open questions / known issues
-- No blocking questions; M0 may surface scope gaps (D3/D4) that need a user decision.
+- No blocking questions for M2. D3/D4 runtime wiring still to confirm in M3/M5.
 - Builder docs mention Python plugins, but the Flatpak ships only the GJS loader; C loader support is unverified.
 - Plugin ABI is pinned to Builder 50; Builder upgrades break it until rebuilt.
 - Session bus is same-user accessible; the approval gate is not a defense against hostile local processes.
+- Builder 50 `ide_buffer_manager_find_buffer` is unsafe from GJS (transfer-full annotation on borrowed pointer); plugin uses `foreach` lookup — do not reintroduce.
+- In this project `IdeBuildManager.list_targets_async` returned null, so `project_info` reports build system `fallback`; check in M3.
+- `diagnostics_get` columns are null when the provider reports none (codespell); `wait_ms` may wait the full timeout even when `fresh` is already true (observed 1191 ms for 1200 ms).
 
 ## Build / run / review
 Plugin dev: repo `plugin/` symlinked to `~/.var/app/org.gnome.Builder/data/gnome-builder/plugins/builder-mcp`; restart Builder to reload. Start: `flatpak run org.gnome.Builder` (optionally `--project <dir>`).
-Server: `cd mcp-server && npm install && npm run build`; run `node dist/index.js` (stdio). Checks: `npm run typecheck`, `npm test`, `node scripts/bench-status.mjs`. Registered in OpenCode config `~/.config/opencode/opencode.json` as `gnome-builder-mcp` (takes effect after OpenCode restart; backup saved beside it).
+Server: `cd mcp-server && npm install && npm run build`; run `node dist/index.js` (stdio). Checks: `npm run typecheck`, `npm test`, live `node scripts/smoke-reads.mjs PROGRESS.md`, start test `node scripts/smoke-open-project.mjs` (Builder closed), latency `node scripts/bench-reads.mjs 40 PROGRESS.md`. Registered in OpenCode config `~/.config/opencode/opencode.json` as `gnome-builder-mcp` (takes effect after OpenCode restart; backup saved beside it).
 Inspector smoke: `npx -y @modelcontextprotocol/inspector --cli node dist/index.js --method tools/call --tool-name builder_status` (run from `mcp-server/`).
 
 ## Measurements (C15)
 Measured 2026-12-23 (M0.3), `builder_status` via stdio MCP client → D-Bus → plugin, 40 calls (35 warm): median 4.6–5.6 ms, p95 7.2–8.5 ms.
 Targets set before M1: MCP read calls median ≤ 100 ms / p95 ≤ 250 ms; `builder_status` median ≤ 50 ms / p95 ≤ 150 ms; `buffer_apply_edits` median ≤ 200 ms / p95 ≤ 500 ms; `diagnostics_get` median ≤ 150 ms / p95 ≤ 400 ms.
-Not yet baselined (tool does not exist): `buffer_read`, `buffer_apply_edits`, `diagnostics_get` — measured in M1/M2 against the targets above; re-checked at M6.
+M1.1 measured 2026-12-23 via stdio MCP client → D-Bus → plugin, 40 calls (35 warm) (`scripts/bench-reads.mjs`): `builder_status` median 2.6 ms / p95 4.8 ms; `buffer_read` median 3.4 ms / p95 5.9 ms; `diagnostics_get` median 2.7 ms / p95 4.4 ms. All meet the targets above.
+Not yet baselined (tool does not exist): `buffer_apply_edits` — measured in M2 against the target below; all re-checked at M6.
 
 ## Credits
 GNOME Builder / libide (GNOME; GPL-3.0-or-later with LGPL/MIT components). No external assets yet.

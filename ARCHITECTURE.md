@@ -15,11 +15,13 @@
 
 Resolved in M0: plugin install path = user plugin dir (no Flatpak extension needed); sandbox ownership of `org.gnome.Builder.Mcp`; Node 26 runs MCP SDK 1.32.3 + `dbus-next` 0.10.2 (D2); MCP client strips `DBUS_SESSION_BUS_ADDRESS`, so the server falls back to `$XDG_RUNTIME_DIR/bus` with a 2 s connect timeout. GJS API reachability above the ping is expected from the public headers/GIR but still confirmed per tool in its milestone.
 
+Verified at runtime in M1 (GJS, Builder 50.0): `Ide.Application.get_active_workbench()`, `workbench.open_at_async(file, hint, line, offset, flags, Panel.Position, cancellable, cb)` (`hint` `"editorui"`, non-null `Panel.Position`), `IdeWorkbench.get_project_info`, `IdeWorkspace` pages/panels, `IdeBufferManager.foreach`, `IdeBuffer` content/iter/change count/state, `IdeDiagnosticsManager.from_context().get_diagnostics_for_file/for_buffer`; `IdeBuildManager.list_targets_async` returns null (project reports build system `fallback`). Diagnostics may carry no column (codespell) → `column: null`. `BufferRead` uses live buffers when open via `foreach` lookup and reads disk otherwise without opening pages; the server runs `flatpak run org.gnome.Builder --project <abs>` and polls `Ping` when `OpenProject` reports `not_connected`.
+
 ## Capability audit (M0.3, from Builder 50.0 source + installed public headers)
 | Req | Public libide surface found | Status / risk |
 | --- | --- | --- |
 | R2 | `ide_workbench_get_project_info`, `ide_workbench_get_current_workspace`, `ide_workspace_foreach_page`, `ide_workbench_open_async`, `ide_context_ref_workdir`; `IdeProjectInfo` fields | covered; `project_files` via Gio inside root |
-| R3 | `ide_buffer_manager_foreach/find_buffer`, `ide_buffer_dup_content`, `ide_buffer_get_change_count`, `changed_on_volume`, `get_read_only`, `get_language_id` | covered |
+| R3 | `ide_buffer_manager_foreach/find_buffer`, `ide_buffer_dup_content`, `ide_buffer_get_change_count`, `changed_on_volume`, `get_read_only`, `get_language_id` | covered; **use `foreach`**: `find_buffer` is annotated transfer-full but returns a borrowed pointer, so GJS unrefs and destroys live buffers (Builder crash, reproduced M1.1); reads never open pages |
 | R4 | `IdeTextEdit` + `ide_buffer_manager_apply_edits_async` (auto-saves → **not used**), GtkTextBuffer edits on `IdeBuffer` with `ide_buffer_get_iter_at_location`, `ide_buffer_save_file_async`, `save_all_async`, `ide_buffer_format_selection_async`, `IdeEditorPage.discard_changes`; file ops via Gio; `ide_project_rename_file_async` | covered; per-buffer reload API to confirm in M2 |
 | R5 | `ide_diagnostics_manager_get_diagnostics_for_file/get_busy/rediagnose` + change signals | covered |
 | R6 | `ide_search_engine_search_async` returns opaque `IdeSearchResult`s; `ide_buffer_get_symbol_resolvers` + `IdeSymbolResolver` lookup; `ide_buffer_code_action_query_async` + `IdeCodeAction.execute_async`; `ide_buffer_get_rename_provider`; `ide_lsp_client_call_async` but clients are owned by private language plugins | partial; project-wide search/symbols likely plugin-side scan; confirm M4 |
@@ -40,7 +42,7 @@ Out: public distribution/upstreaming, other editors, remote/HTTP transport, non-
 | --- | --- | --- |
 | Builder plugin | `plugin/` (GJS `Ide.ApplicationAddin`, installed in Builder's user plugin dir `$XDG_DATA_HOME/gnome-builder/plugins/builder-mcp/`) | Loads inside Builder; owns session D-Bus object `org.gnome.Builder.Mcp` at `/org/gnome/Builder/Mcp`; executes libide calls on the GTK main thread; keeps the job registry and output ring buffers for build, run and terminal. |
 | Host MCP server | `mcp-server/` (TypeScript, Node) | Speaks MCP over stdio to OpenCode; validates params; classifies tools; runs the approval/policy engine; calls the bridge over session D-Bus; maps errors; logs to stderr. |
-| Shared protocol | `shared/` | Internal method names, params/result JSON schemas, error codes and the tool registry (`read`/`nav`/`mutate`): one source for both sides. |
+| Shared protocol | `mcp-server/src/registry.ts` | Tool classification (`read`/`nav`/`mutate`) for every R1–R11 tool; plugin bridge method names and error codes match `INTERFACE.md` and this doc. |
 | Scripts | `scripts/` | Install/uninstall plugin into Builder's user plugin dir, dev loop, smoke checks. |
 
 No binary assets or credentials.
@@ -81,12 +83,13 @@ No binary assets or credentials.
 - Internal bridge protocol version and MCP server version are separate; `builder_status` reports both and refuses mismatched protocol majors.
 - Plugin metadata pins `X-Builder-ABI=50`; mismatch must fail visibly with an install hint.
 
-## Suggested organization (confirm in M0)
+## Organization
 ```
-plugin/      .plugin metadata, GJS bridge, job manager
-mcp-server/  src/{tools,bridge,approval,config}/, test/
-shared/      protocol schemas, tool-classification registry
-scripts/     install, uninstall, smoke
+plugin/                      .plugin metadata, GJS bridge (M1 read/nav methods)
+mcp-server/src/{tools,bridge,approval,config}.ts, launcher.ts, registry.ts
+mcp-server/test/             unit tests (mock bridge)
+mcp-server/scripts/          bench, smoke
+scripts/                     install, uninstall, dev loop (M6)
 ```
 License for personal use is not chosen yet; review before sharing (Builder is GPL-3.0-or-later with mixed LGPL/MIT components).
 

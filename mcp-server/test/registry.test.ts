@@ -1,0 +1,99 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { APPROVAL_TOOLS, TOOL_KINDS, TOOL_REGISTRY } from '../src/registry.js';
+
+interface InterfaceTool {
+  kind: string;
+  requirement: string;
+}
+
+function parseInterfaceTools(): Map<string, InterfaceTool> {
+  const text = readFileSync(new URL('../../INTERFACE.md', import.meta.url), 'utf8');
+  const lines = text.split(/\r?\n/);
+  const tools = new Map<string, InterfaceTool>();
+  let section: string | null = null;
+
+  for (const line of lines) {
+    const heading = /^## (R\d+)\b/.exec(line);
+    if (heading) {
+      section = heading[1] ?? null;
+      continue;
+    }
+    if (/^## /.test(line)) {
+      section = null;
+      continue;
+    }
+    if (!section || section === 'R12') continue;
+    if (!line.startsWith('| `')) continue;
+
+    const cells = line
+      .split('|')
+      .slice(1, -1)
+      .map((cell) => cell.trim());
+    const names = [...(cells[0] ?? '').matchAll(/`([a-z0-9_]+)`/g)].map((m) => m[1] ?? '');
+    if (names.length === 0) continue;
+
+    let kind = cells[1] ?? '';
+    if (section === 'R4') kind = 'mutate';
+    if (section === 'R5') kind = 'read';
+    for (const name of names) {
+      if (tools.has(name)) throw new Error(`duplicate tool in INTERFACE.md: ${name}`);
+      tools.set(name, { kind, requirement: section });
+    }
+  }
+  return tools;
+}
+
+test('registry classifies every INTERFACE.md tool with the documented kind', () => {
+  const expected = parseInterfaceTools();
+  assert.ok(expected.size > 50, 'parser should find all R1-R11 tools');
+
+  const actual: Record<string, string> = {};
+  for (const entry of TOOL_REGISTRY) actual[entry.name] = entry.kind;
+
+  const expectedKinds: Record<string, string> = {};
+  for (const [name, info] of expected) expectedKinds[name] = info.kind;
+
+  assert.deepEqual(actual, expectedKinds);
+});
+
+test('every registry entry is unique with a valid kind and requirement', () => {
+  const seen = new Set<string>();
+  for (const entry of TOOL_REGISTRY) {
+    assert.match(entry.name, /^[a-z][a-z0-9_]*$/);
+    assert.ok(!seen.has(entry.name), `duplicate ${entry.name}`);
+    seen.add(entry.name);
+    assert.ok(['read', 'nav', 'mutate'].includes(entry.kind), `bad kind for ${entry.name}`);
+    assert.match(entry.requirement, /^R(?:[1-9]|1[0-2])$/);
+    assert.match(entry.milestone, /^M[0-6]$/);
+  }
+});
+
+test('approval tools are the only unclassified tools', () => {
+  const text = readFileSync(new URL('../../INTERFACE.md', import.meta.url), 'utf8');
+  for (const name of APPROVAL_TOOLS) {
+    assert.ok(text.includes(`\`${name}\``), `${name} must be documented`);
+    assert.equal(TOOL_KINDS[name], undefined, `${name} must not be in TOOL_KINDS`);
+  }
+});
+
+test('M1 registry slice is exactly the read-only core', () => {
+  const m1 = TOOL_REGISTRY.filter((entry) => entry.milestone === 'M1');
+  assert.deepEqual(
+    m1.map((entry) => entry.name).sort(),
+    [
+      'buffer_list',
+      'buffer_read',
+      'builder_open_project',
+      'builder_status',
+      'diagnostics_get',
+      'file_open',
+      'project_files',
+      'project_info',
+      'workbench_focus',
+      'workbench_state',
+    ]
+  );
+  assert.ok(m1.every((entry) => entry.kind === 'read' || entry.kind === 'nav'));
+});

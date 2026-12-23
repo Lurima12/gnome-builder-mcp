@@ -19,7 +19,7 @@ When Builder is closed, the plugin is absent/incompatible, or D-Bus is unreachab
 | Tool | Kind | Behavior |
 | --- | --- | --- |
 | `project_info` | read | Name, root, build system, build configs/targets summary. |
-| `project_files` | read | List a directory or tree under root; optional glob/depth; hides VCS/build noise where Builder does. |
+| `project_files` | read | List a directory or tree under root: `path` (root default), `depth` 1–10 (default 3), `glob` (`*`, `?`, `**`, matched relative to `path`); hides VCS/build noise. |
 | `workbench_state` | read | Workspace, open pages (id, kind, title), active page, visible panels. |
 | `file_open` | nav | Open a project-relative path in the editor; returns `buffer_id`. |
 | `workbench_focus` | nav | Focus a page or panel id from `workbench_state`. |
@@ -45,7 +45,7 @@ Locations: `line` 1-based, `column` 1-based Unicode code points; ranges are half
 ## R5 — Diagnostics (read)
 | Tool | Behavior |
 | --- | --- |
-| `diagnostics_get` | Errors/warnings/notes for a buffer/path or whole project: message, severity, file, range, source. Optional `wait_ms` waits for a fresh run. |
+| `diagnostics_get` | Errors/warnings/notes for a buffer/path or all open buffers (scope it): message, severity, file, 1-based line range, source; `column` may be null when the provider gives none. Optional `wait_ms` (0–10000) waits for a fresh run. |
 ## R6 — Search, symbols & code intelligence
 | Tool | Kind | Behavior |
 | --- | --- | --- |
@@ -124,7 +124,7 @@ Every tool is classified `read`/`nav` (free) or `mutate` (gated) in one code-own
 
 `approval_apply`, `approval_discard` and `approval_list` are the only unclassified tools: apply consumes an approval, discard only removes a pending entry, list is read.
 ## Errors & edge cases
-Errors return `{code, message, details?}` in the tool result. Codes: `not_connected`, `builder_busy`, `not_found`, `not_in_project`, `invalid_range`, `stale_edit`, `approval_required`, `approval_expired`, `conflict`, `unsupported`, `command_failed`, `timeout`, `internal`.
+Errors return `{code, message, details?}` in the tool result. Codes: `not_connected`, `builder_busy`, `not_found`, `not_in_project`, `invalid_params`, `invalid_range`, `stale_edit`, `approval_required`, `approval_expired`, `conflict`, `unsupported`, `command_failed`, `timeout`, `internal`.
 
 | Situation | Expected behavior |
 | --- | --- |

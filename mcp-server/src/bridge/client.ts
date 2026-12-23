@@ -76,6 +76,10 @@ export interface BridgeCallOptions {
   timeoutMs?: number;
 }
 
+export interface BridgeLike {
+  call<T>(method: string, params?: Record<string, unknown>, options?: BridgeCallOptions): Promise<T>;
+}
+
 export class BridgeClient {
   private bus: dbus.MessageBus | null = null;
   private iface: dbus.ClientInterface | null = null;
