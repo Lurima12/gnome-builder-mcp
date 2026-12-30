@@ -57,7 +57,7 @@ const transport = new StdioClientTransport({
     XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR ?? `/run/user/${process.getuid?.() ?? ''}`,
   },
 });
-const client = new Client({ name: 'smoke-lifecycle', version: '0.1.0' });
+const client = new Client({ name: 'smoke-lifecycle', version: '0.1.1' });
 await client.connect(transport);
 const call = async (name, args = {}) => {
   const res = await client.callTool({ name, arguments: args });
@@ -95,13 +95,13 @@ try {
   expect(missing.error?.code === 'not_connected', `plugin missing error: ${JSON.stringify(missing)}`);
   summary.steps.plugin_missing = { connected: missing.connected, code: missing.error?.code };
 
-  // 2. Install is idempotent; restart Builder -> plugin 0.1.0 loaded on same MCP server.
+  // 2. Install is idempotent; restart Builder -> plugin 0.1.1 loaded on same MCP server.
   install();
   install();
   killBuilder();
   startBuilder();
   const loaded = await waitConnected(true, 20000);
-  expect(loaded.builder_plugin_version === '0.1.0' && loaded.bridge_protocol === 1, `loaded status ${JSON.stringify(loaded)}`);
+  expect(loaded.builder_plugin_version === '0.1.1' && loaded.bridge_protocol === 1, `loaded status ${JSON.stringify(loaded)}`);
   summary.steps.install_reload = { plugin: loaded.builder_plugin_version, protocol: loaded.bridge_protocol };
 
   // 3. Wrong ABI plugin metadata -> plugin rejected -> not_connected; reinstall restores.
@@ -117,7 +117,7 @@ try {
   killBuilder();
   startBuilder();
   const restored = await waitConnected(true, 20000);
-  expect(restored.builder_plugin_version === '0.1.0', `restored plugin ${JSON.stringify(restored)}`);
+  expect(restored.builder_plugin_version === '0.1.1', `restored plugin ${JSON.stringify(restored)}`);
   summary.steps.abi_restore = { plugin: restored.builder_plugin_version };
 
   // 4. Builder closed -> not_connected; builder_open_project starts it and recovers on the same server.
@@ -129,7 +129,7 @@ try {
   const opened = await call('builder_open_project', { path: project });
   expect(opened.isError === false && opened.body.opened === true, `open project after closed: ${JSON.stringify(opened.body)}`);
   const recovered = await waitConnected(true, 10000);
-  expect(recovered.connected === true && recovered.builder_plugin_version === '0.1.0', `recovered ${JSON.stringify(recovered)}`);
+  expect(recovered.connected === true && recovered.builder_plugin_version === '0.1.1', `recovered ${JSON.stringify(recovered)}`);
   summary.steps.recovered_same_server = { started_builder: opened.body.started_builder === true, plugin: recovered.builder_plugin_version };
   summary.result = 'pass';
 } catch (error) {

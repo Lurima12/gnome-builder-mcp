@@ -56,7 +56,7 @@ const transport = new StdioClientTransport({
     XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR ?? `/run/user/${process.getuid?.() ?? ''}`,
   },
 });
-const client = new Client({ name: 'demo-workflow', version: '0.1.0' });
+const client = new Client({ name: 'demo-workflow', version: '0.1.1' });
 await client.connect(transport);
 const call = async (name, args = {}) => {
   const res = await client.callTool({ name, arguments: args });
@@ -108,7 +108,7 @@ try {
   await sleep(500);
   const status = ok(await call('builder_status'), 'builder_status');
   expect(status.connected === true && realpathSync(status.project.root) === root, `active project mismatch ${JSON.stringify(status.project)}`);
-  expect(status.builder_plugin_version === '0.1.0', `plugin version ${status.builder_plugin_version}`);
+  expect(status.builder_plugin_version === '0.1.1', `plugin version ${status.builder_plugin_version}`);
   const info = ok(await call('project_info'), 'project_info');
   expect(info.project?.root === root || info.root === root || JSON.stringify(info).includes(root), 'project_info root');
   const files = ok(await call('project_files', { depth: 1 }), 'project_files');

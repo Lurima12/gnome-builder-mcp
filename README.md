@@ -9,6 +9,21 @@ Personal MCP bridge that lets an AI client (OpenCode first) control a live GNOME
 - `git` on the host for R9 VCS tools.
 - Optional: `clangd`/`gdb` inside the Builder Flatpak for language/debug features (both ship with this Builder).
 
+## Install as MCP Bundle (.mcpb)
+
+Download `gnome-builder-mcp-0.1.1.mcpb` from the GitHub Releases page and open it with any MCPB-capable host (Claude Desktop and other MCP Bundle hosts):
+
+https://github.com/Lurima12/gnome-builder-mcp/releases
+
+The `.mcpb` bundle contains `manifest.json`, an icon, the Builder GJS plugin, the prebuilt MCP server, and runtime `node_modules`. On first start, the server automatically copies its bundled plugin into Builder's user plugin directory (if missing or outdated; an existing symlink is left untouched). Restart GNOME Builder after the first launch so it loads the plugin:
+
+```bash
+flatpak kill org.gnome.Builder 2>/dev/null || true
+flatpak run org.gnome.Builder --project /path/to/project
+```
+
+Requirements for the bundle: Linux with the GNOME Builder 50 Flatpak and Node.js >= 22 available on `PATH`. Validate or unpack the artifact with the official CLI if needed: `npx -y @anthropic-ai/mcpb validate manifest.json` / `npx -y @anthropic-ai/mcpb unpack gnome-builder-mcp-0.1.1.mcpb`.
+
 ## Install from a release (universal, offline)
 
 Download the latest `gnome-builder-mcp-<version>-universal.tar.gz` (and `SHA256SUMS.txt`) from the GitHub Releases page:
@@ -16,8 +31,8 @@ Download the latest `gnome-builder-mcp-<version>-universal.tar.gz` (and `SHA256S
 https://github.com/Lurima12/gnome-builder-mcp/releases
 
 ```bash
-tar -xzf gnome-builder-mcp-0.1.0-universal.tar.gz
-cd gnome-builder-mcp-0.1.0
+tar -xzf gnome-builder-mcp-0.1.1-universal.tar.gz
+cd gnome-builder-mcp-0.1.1
 ./install.sh
 ```
 
@@ -106,6 +121,8 @@ Generic MCP agent config:
 ```
 
 Restart the agent after editing its MCP config.
+
+Troubleshooting: if the server exits with `ERR_MODULE_NOT_FOUND` for `@modelcontextprotocol/sdk`, dependencies are missing — run `npm ci` in `mcp-server/` (or use the self-contained universal/`.mcpb` bundle, which includes `node_modules`).
 
 ## Uninstall
 

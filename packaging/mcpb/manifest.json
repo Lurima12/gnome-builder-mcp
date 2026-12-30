@@ -1,0 +1,51 @@
+{
+  "manifest_version": "0.3",
+  "name": "gnome-builder-mcp",
+  "display_name": "GNOME Builder MCP",
+  "version": "0.1.1",
+  "description": "Control a live GNOME Builder 50 IDE from any MCP-capable AI agent: files, buffers, build/run, terminal, search, Git, debugger, settings.",
+  "long_description": "GNOME Builder MCP bridges MCP-capable AI agents to a live GNOME Builder 50 Flatpak on Linux. It bundles a GJS Builder plugin (auto-installed on server startup) and a TypeScript stdio MCP server exposing 67 tools: project and buffer inspection, gated editing and file operations, search and code intelligence, build/run jobs, terminal control, Git operations, debugger control, whitelisted settings, notifications, and two-step approvals.",
+  "author": {
+    "name": "Lurima12",
+    "url": "https://github.com/Lurima12"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Lurima12/gnome-builder-mcp"
+  },
+  "homepage": "https://github.com/Lurima12/gnome-builder-mcp",
+  "documentation": "https://github.com/Lurima12/gnome-builder-mcp/blob/main/README.md",
+  "support": "https://github.com/Lurima12/gnome-builder-mcp/issues",
+  "icon": "icon.png",
+  "server": {
+    "type": "node",
+    "entry_point": "server/dist/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": [
+        "${__dirname}/server/dist/index.js"
+      ],
+      "env": {
+        "BUILDER_MCP_BUNDLED_PLUGIN_DIR": "${__dirname}/plugin"
+      }
+    }
+  },
+  "tools_generated": true,
+  "keywords": [
+    "gnome-builder",
+    "ide",
+    "mcp",
+    "gtk",
+    "linux",
+    "development"
+  ],
+  "license": "UNLICENSED",
+  "compatibility": {
+    "platforms": [
+      "linux"
+    ],
+    "runtimes": {
+      "node": ">=22"
+    }
+  }
+}
